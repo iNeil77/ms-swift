@@ -19,6 +19,7 @@ from .minimax_m2 import MinimaxM2AgentTemplate
 from .minimax_m3 import MinimaxM3AgentTemplate
 from .mistral import MistralAgentTemplate
 from .nemotron import Nemotron3_5AgentTemplate
+from .octolong import OctoLongAgentTemplate
 from .qwen import QwenEnAgentTemplate, QwenEnParallelAgentTemplate, QwenZhAgentTemplate, QwenZhParallelAgentTemplate
 from .qwen3_coder import Qwen3_5AgentTemplate, Qwen3CoderAgentTemplate
 from .qwen4_moe import Qwen4MoeAgentTemplate
@@ -46,6 +47,7 @@ agent_template_map = {
     'qwen4_moe': Qwen4MoeAgentTemplate,
     'hermes': HermesAgentTemplate,
     'hunyuan_hermes': HunyuanHermesAgentTemplate,
+    'octolong': OctoLongAgentTemplate,
     'hy_v3_preview': HyV3PreviewAgentTemplate,
     'hy_v3': HyV3AgentTemplate,
     'toolbench': ToolBenchAgentTemplate,  # ref: https://modelscope.cn/datasets/swift/ToolBench
