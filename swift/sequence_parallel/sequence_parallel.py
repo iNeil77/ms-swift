@@ -170,6 +170,24 @@ class SequenceParallel:
                 return origin_find_packed_sequence_indices(position_ids)
 
             masking_utils.find_packed_sequence_indices = find_packed_sequence_indices
+
+            # Newer transformers (seen on 5.24 and 5.26) also remap q_idx/kv_idx to per-sequence
+            # positions through `remap_positions_for_packed_sequence(mask_function, position_ids)`.
+            # It receives the same local (sharded) `position_ids` and indexes it with the unsharded
+            # q_idx/kv_idx, so patching `find_packed_sequence_indices` alone still walks out of
+            # bounds. Hand it the full-length ids too. The -1 padding makes every pad token its own
+            # one-token sequence, so pad rows attend only to themselves and never to real tokens.
+            origin_remap_positions = getattr(masking_utils, 'remap_positions_for_packed_sequence', None)
+            if origin_remap_positions is not None:
+
+                def remap_positions_for_packed_sequence(mask_function, position_ids: torch.Tensor):
+                    real_position_ids = self.real_position_ids
+                    if self.world_size > 1 and real_position_ids is not None:
+                        position_ids = self.pad(
+                            real_position_ids, padding_value=-1, position_ids=real_position_ids)
+                    return origin_remap_positions(mask_function, position_ids)
+
+                masking_utils.remap_positions_for_packed_sequence = remap_positions_for_packed_sequence
         except ImportError:
             pass
 
