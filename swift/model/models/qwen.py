@@ -24,8 +24,8 @@ from typing import Dict, Optional, Tuple, Type, Union
 from swift.sequence_parallel import sequence_parallel
 from swift.template import TemplateType
 from swift.utils import (Processor, get_cu_seqlens_from_position_ids, get_device_count, get_dist_setting, get_env_args,
-                         get_logger, get_nested_submodule, is_deepspeed_enabled, is_dist, safe_snapshot_download,
-                         to_device)
+                         get_logger, get_nested_submodule, get_packed_seq_params, is_deepspeed_enabled, is_dist,
+                         safe_snapshot_download, to_device)
 from ..constant import LLMModelType, MLLMModelType, RMModelType
 from ..model_arch import ModelArch
 from ..model_meta import Model, ModelGroup, ModelMeta
@@ -2482,26 +2482,56 @@ def _strip_vision_no_split(model, *vision_class_names: str) -> None:
         model._no_split_modules = pruned
 
 
+def _inject_qwen3_5_text_packing_kwargs(_module, args, kwargs):
+    """Tell a text-only Qwen3.5 model where packed samples start when sequence parallel is off.
+
+    The multimodal ``qwen3_5`` template adds ``cu_seq_lens_q`` & co. in its data collator. The
+    text-only model types pair with plain text templates (``qwen3_nothinking``, ``octolong``) that
+    do not, so with ``--packing`` / ``--padding_free`` the linear-attention layers saw one long
+    sequence and carried their recurrent state from each packed sample into the next. Sequence
+    parallel derives the boundaries itself, so this only fills the gap when it is disabled.
+    """
+    if sequence_parallel.enabled() or kwargs.get('cu_seq_lens_q') is not None:
+        return None
+    position_ids = kwargs.get('position_ids')
+    if not torch.is_tensor(position_ids) or position_ids.ndim != 2 or position_ids.shape[0] != 1:
+        return None
+    packed_seq_params = get_packed_seq_params(position_ids)
+    if not _has_multiple_sequences(packed_seq_params['cu_seq_lens_q']):
+        return None
+    kwargs.update(packed_seq_params)
+    return args, kwargs
+
+
 class Qwen3_5TextLoader(QwenLoader):
+    causal_lm_cls_name = 'Qwen3_5ForCausalLM'
+    pretrained_cls_name = 'Qwen3_5PreTrainedModel'
+    vision_block_name = 'Qwen3_5VisionBlock'
+
+    def _update_attn_impl(self, config):
+        # QwenLoader only sets the Qwen1 `use_flash_attn` flag, which Qwen3.5 ignores, so
+        # `--attn_impl flash_attn` silently ran SDPA. Use the standard handling instead.
+        ModelLoader._update_attn_impl(self, config)
 
     def get_model(self, model_dir: str, config, processor, model_kwargs) -> PreTrainedModel:
-        from transformers import Qwen3_5ForCausalLM
-        self.auto_model_cls = self.auto_model_cls or Qwen3_5ForCausalLM
+        import transformers
+        self.auto_model_cls = self.auto_model_cls or getattr(transformers, self.causal_lm_cls_name)
         _patch_qwen3_5_linear_attention_sequence_parallel()
-        model = super().get_model(model_dir, config, processor, model_kwargs)
-        _strip_vision_no_split(model, 'Qwen3_5VisionBlock')
+        # Same safeguards as the multimodal Qwen3_5Loader / Qwen3_5MoeLoader above.
+        _disable_cudnn_sdpa_for_head_dim_256(config)
+        keep_in_fp32_modules = _get_qwen3_5_keep_in_fp32_modules(model_dir, config, model_kwargs)
+        with _patch_qwen3_5_keep_in_fp32_modules(
+                getattr(transformers, self.pretrained_cls_name), keep_in_fp32_modules):
+            model = super().get_model(model_dir, config, processor, model_kwargs)
+        _strip_vision_no_split(model, self.vision_block_name)
+        model.register_forward_pre_hook(_inject_qwen3_5_text_packing_kwargs, with_kwargs=True)
         return model
 
 
-class Qwen3_5MoeTextLoader(QwenLoader):
-
-    def get_model(self, model_dir: str, config, processor, model_kwargs) -> PreTrainedModel:
-        from transformers import Qwen3_5MoeForCausalLM
-        self.auto_model_cls = self.auto_model_cls or Qwen3_5MoeForCausalLM
-        _patch_qwen3_5_linear_attention_sequence_parallel()
-        model = super().get_model(model_dir, config, processor, model_kwargs)
-        _strip_vision_no_split(model, 'Qwen3_5MoeVisionBlock')
-        return model
+class Qwen3_5MoeTextLoader(Qwen3_5TextLoader):
+    causal_lm_cls_name = 'Qwen3_5MoeForCausalLM'
+    pretrained_cls_name = 'Qwen3_5MoePreTrainedModel'
+    vision_block_name = 'Qwen3_5MoeVisionBlock'
 
 
 register_model(
