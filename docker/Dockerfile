@@ -1,16 +1,35 @@
+# syntax=docker/dockerfile:1.7
+#
 # OctoLong ms-swift training image.
 #
 # Self-contained CUDA + ms-swift image for multi-node SFT with the
-# iNeil77/ms-swift fork (branch v4.2.0-multiturn-sft) which adds the
+# iNeil77/ms-swift fork (branch v4.6.2-multiturn-sft) which adds the
 # `octolong` template + agent_template that produce byte-equivalent output to
 # Qwen3's HF chat_template.
 #
-# Pinned stack (all compatible with cu130 / torch 2.11):
-#   CUDA 13.1.2, Python 3.12, torch 2.11.0, vllm 0.20.2, lmdeploy 0.13.0,
-#   flash-attn 2.8.3, deepspeed 0.19.0 (CPU ops prebuilt), liger_kernel,
-#   transformers 4.56-5.8, trl <1.0, peft <0.20, datasets >=3.0,<4.8.5,
-#   xformers 0.0.34, flash-linear-attention + tilelang + causal-conv1d +
-#   mamba-ssm for hybrid linear-attention models.
+# Pinned stack (every version below is a build ARG):
+#   NGC CUDA 13.5.1 + cuDNN (devel, Ubuntu 24.04), Python 3.12 (venv at
+#   /opt/venv), torch 2.16.0+cu135, torchvision 0.29.2, torchaudio 2.11.1,
+#   transformers 5.26.0, datasets 4.8.4, accelerate 1.16.0, peft 0.22.0,
+#   trl 0.29.1, deepspeed 0.20.4 (CPU ops prebuilt), flash-attn 2.8.3.post2,
+#   liger-kernel 0.8.7, xformers 0.0.36, vllm 0.36.0, lmdeploy 0.18.0,
+#   flash-linear-attention 0.6.2 + causal-conv1d 1.7.0 + mamba-ssm
+#   2.3.2.post1 + tilelang for hybrid linear-attention models.
+#
+# Three places where "latest" needed a decision:
+#   * transformers 5.26.0 is the newest release ms-swift 4.6.2 admits
+#     (`transformers<5.27.0`).
+#   * transformers>=5.25 requires huggingface-hub>=2.4, while every datasets
+#     release ms-swift 4.6.2 admits (`datasets<4.8.5`) *and* that ships
+#     `datasets.features.Json` (which swift imports) declares
+#     huggingface-hub<2.0. Left alone, pip "resolves" this by downgrading
+#     datasets to 4.1.1, which then breaks swift's tokenization map. Step 10
+#     therefore force-installs datasets with --no-deps and asserts the import.
+#   * vllm 0.36.0 officially pins torch==2.14.0. It is installed here against
+#     torch 2.16.0 (import + chat generation smoke-tested). To get vLLM's
+#     supported pairing instead:
+#       --build-arg TORCH_VERSION=2.14.0 --build-arg TORCH_CUDA=cu132 \
+#       --build-arg CUDA_IMAGE=nvcr.io/nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04
 #
 # Build (BuildKit-enabled, with apt + pip + ccache mounts that DON'T bloat
 # the final image). The Dockerfile references no local files in the build
@@ -18,22 +37,31 @@
 #
 #   cd /path/to/ms-swift
 #   docker buildx build --progress=plain \
-#       -t ineil77/ms-swift:v4.2.0-multiturn-sft-extras \
+#       -t ineil77/ms-swift:v4.6.2-multiturn-sft-long \
 #       --load \
 #       -f docker/Dockerfile docker/
 #
+# Docker caches the clone in step 10 by its command text, not by what the
+# branch points at. After pushing new commits to SWIFT_REF, rebuild with
+# --build-arg SWIFT_REF=<commit sha> (or --no-cache) to pick them up.
+#
 # Smoke test:
-#   docker run --gpus all --rm -it ineil77/ms-swift:v4.2.0-multiturn-sft-extras \
+#   docker run --gpus all --rm -it ineil77/ms-swift:v4.6.2-multiturn-sft-long \
 #       python -c "import swift; from swift.template.register import TEMPLATE_MAPPING; \
 #                  from swift.agent_template import agent_template_map; \
 #                  print('octolong template registered:', 'octolong' in TEMPLATE_MAPPING); \
 #                  print('octolong agent_template registered:', 'octolong' in agent_template_map)"
 #
 # Notes on size and rebuild speed:
-#   * The base nvidia/cuda:13.1.2-cudnn-devel image is required (~3.95 GB
-#     content) because Triton (used by liger-kernel, flash-linear-attention,
-#     tilelang) JIT-compiles to PTX at runtime and needs ptxas from the
-#     CUDA toolkit. A multi-stage runtime-only final layer would break this.
+#   * The cudnn-devel base image is required because Triton (used by
+#     liger-kernel, flash-linear-attention, tilelang) JIT-compiles to PTX at
+#     runtime and needs ptxas from the CUDA toolkit. A multi-stage
+#     runtime-only final layer would break this.
+#   * Keep the base image's CUDA release in step with TORCH_CUDA. The image
+#     puts the toolkit's lib64 on LD_LIBRARY_PATH; a toolkit that differs from
+#     the CUDA runtime bundled in the torch wheel can make cuDNN fail to load
+#     its sub-libraries (seen as CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED in
+#     scaled_dot_product_attention).
 #   * Each compile-heavy step (deepspeed, flash-attn, causal-conv1d,
 #     mamba-ssm) ends with an explicit cleanup that removes /tmp build
 #     trees, ccache by-products, and any pip-cached wheels. ccache itself
@@ -43,9 +71,8 @@
 #     caches between builds for the same daemon, but those caches do NOT
 #     end up in any image layer.
 
-# syntax=docker/dockerfile:1.7
-
-FROM nvidia/cuda:13.1.2-cudnn-devel-ubuntu22.04
+ARG CUDA_IMAGE=nvcr.io/nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04
+FROM ${CUDA_IMAGE}
 
 # ---------------------------------------------------------------------------
 # Global env. PIP_NO_CACHE_DIR=1 prevents pip from leaving a per-user wheel
@@ -80,18 +107,36 @@ ENV CUDA_HOME=/usr/local/cuda \
 # cpp_extension shells out to the host compiler.
 
 # ---------------------------------------------------------------------------
-# 1. System packages + Python 3.12 (deadsnakes ppa). Uses BuildKit apt
-# cache mounts so apt-get's archive doesn't end up in the final layer.
+# Stack versions. Override any of them with --build-arg.
+# ---------------------------------------------------------------------------
+ARG TORCH_VERSION=2.16.0
+ARG TORCH_CUDA=cu135
+ARG TORCHVISION_VERSION=0.29.2
+ARG TORCHAUDIO_VERSION=2.11.1
+ARG TRANSFORMERS_VERSION=5.26.0
+ARG DATASETS_VERSION=4.8.4
+ARG ACCELERATE_VERSION=1.16.0
+ARG PEFT_VERSION=0.22.0
+ARG TRL_VERSION=0.29.1
+ARG DEEPSPEED_VERSION=0.20.4
+ARG FLASH_ATTN_VERSION=2.8.3.post2
+ARG XFORMERS_VERSION=0.0.36
+ARG VLLM_VERSION=0.36.0
+ARG LMDEPLOY_VERSION=0.18.0
+
+# ---------------------------------------------------------------------------
+# 1. System packages + Python 3.12. Ubuntu 24.04 ships Python 3.12, so no
+# PPA is needed; its system interpreter is "externally managed" (PEP 668),
+# so everything is installed into a venv at /opt/venv that leads PATH. Uses
+# BuildKit apt cache mounts so apt-get's archive doesn't end up in the final
+# layer.
 # ---------------------------------------------------------------------------
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-        software-properties-common ca-certificates curl wget git git-lfs gnupg && \
-    add-apt-repository -y ppa:deadsnakes/ppa && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
+        ca-certificates curl wget git git-lfs gnupg \
         build-essential ninja-build cmake pkg-config ccache \
         libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev \
         libffi-dev liblzma-dev libxml2-dev libxslt1-dev \
@@ -101,39 +146,61 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         iproute2 iputils-ping net-tools rsync openssh-client \
         vim less htop tini \
         python3.12 python3.12-dev python3.12-venv && \
-    curl -fsSL https://bootstrap.pypa.io/get-pip.py | python3.12 - && \
-    update-alternatives --install /usr/bin/python  python  /usr/bin/python3.12 100 && \
-    update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 100 && \
+    python3.12 -m venv /opt/venv && \
     git lfs install && \
     rm -rf /var/log/* /usr/share/doc /usr/share/man /var/tmp/*
 
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:$PATH
+
 # ---------------------------------------------------------------------------
-# 2. PyTorch + audio/vision (cu130 wheels).
+# 2. PyTorch + audio/vision.
+# torch comes from the PyTorch index for TORCH_CUDA; torchvision / torchaudio
+# are published as CUDA-agnostic wheels on PyPI for these releases.
+#
+# The constraints file keeps every later `pip install` (including the
+# --no-deps escapes below) from silently swapping the core stack.
 # Uses a BuildKit pip cache mount so subsequent builds reuse the wheel
 # downloads. The cache lives outside the image.
 # ---------------------------------------------------------------------------
+RUN mkdir -p /etc/pip && \
+    printf '%s\n' \
+        "torch==${TORCH_VERSION}" \
+        "torchvision==${TORCHVISION_VERSION}" \
+        "torchaudio==${TORCHAUDIO_VERSION}" \
+        "transformers==${TRANSFORMERS_VERSION}" \
+        "accelerate==${ACCELERATE_VERSION}" \
+        "peft==${PEFT_VERSION}" \
+        "trl==${TRL_VERSION}" \
+        > /etc/pip/constraints.txt
+ENV PIP_CONSTRAINT=/etc/pip/constraints.txt
+
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python -m pip install --upgrade pip setuptools wheel packaging && \
+    python -m pip install --upgrade pip wheel packaging "setuptools>=78.1.1,<81" && \
     python -m pip install \
-        --index-url https://download.pytorch.org/whl/cu130 \
-        torch==2.11.0 torchaudio==2.11.0 torchvision==0.26.0
+        --extra-index-url https://download.pytorch.org/whl/${TORCH_CUDA} \
+        "torch==${TORCH_VERSION}+${TORCH_CUDA}" \
+        "torchvision==${TORCHVISION_VERSION}" "torchaudio==${TORCHAUDIO_VERSION}"
 
 # ---------------------------------------------------------------------------
-# 3. Core ML dependency stack (versions aligned with modelscope swift4.1.x).
+# 3. Core ML dependency stack (versions aligned with ms-swift 4.6.x).
+# datasets is deliberately left to the resolver here and pinned in step 10;
+# see the header for why.
 # ---------------------------------------------------------------------------
 RUN --mount=type=cache,target=/root/.cache/pip \
     python -m pip install \
-        "transformers>=4.56,<5.9" \
-        "datasets>=3.0,<4.8.5" \
-        "accelerate>=0.34" \
-        "peft>=0.11,<0.20" \
-        "trl>=0.15,<1.0" \
-        "safetensors>=0.4" \
-        "huggingface-hub>=0.24" \
-        "modelscope>=1.23" \
+        "transformers==${TRANSFORMERS_VERSION}" \
+        "accelerate==${ACCELERATE_VERSION}" \
+        "peft==${PEFT_VERSION}" \
+        "trl==${TRL_VERSION}" \
+        "datasets>=4.0,<4.8.5" \
+        "safetensors>=0.8" \
+        "modelscope>=1.34" "modelscope-hub>=0.7.3" \
         awscli pynvml py-cpuinfo deepspeed-kernels \
-        tiktoken sentencepiece einops rouge tqdm matplotlib \
+        tiktoken sentencepiece einops rouge nltk tqdm matplotlib \
         "PyYAML>=5.4" json_repair addict attrdict binpacking dacite \
+        charset_normalizer cpm_kernels importlib_metadata simplejson sortedcontainers \
+        transformers_stream_generator zstandard \
         fastapi "gradio<6.0" "uvicorn[standard]" openai oss2 \
         tensorboard wandb swanlab \
         scipy scikit-learn pandas pillow soundfile librosa \
@@ -144,7 +211,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         "ray[default]>=2.10"
 
 # ---------------------------------------------------------------------------
-# 4. DeepSpeed 0.19.0 with CPU ops prebuilt (CCL/sparse/stochastic disabled).
+# 4. DeepSpeed with CPU ops prebuilt (CCL/sparse/stochastic disabled).
 # Source build inside /tmp; cleanup at end strips ~250 MB of intermediate
 # objects.
 # ---------------------------------------------------------------------------
@@ -156,134 +223,142 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     DS_BUILD_STOCHASTIC_TRANSFORMER=0 \
     DS_BUILD_EVOFORMER_ATTN=0 \
     pip install --no-build-isolation \
-        deepspeed==0.19.0 \
+        "deepspeed==${DEEPSPEED_VERSION}" \
         --config-settings "--global-option=build_ext" \
         --config-settings "--global-option=-j${MAX_JOBS}" && \
     rm -rf /tmp/* /var/tmp/* /root/.cache/torch_extensions
 
 # ---------------------------------------------------------------------------
-# 5. xformers (cu130 wheel; no-deps prevents pip from re-pinning torch).
+# 5. xformers (pure-Python wheel since 0.0.35; no-deps keeps pip from
+# touching torch).
 # ---------------------------------------------------------------------------
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python -m pip install --no-build-isolation --no-deps \
-        --extra-index-url https://download.pytorch.org/whl/cu130 \
-        xformers==0.0.34
+    python -m pip install --no-deps "xformers==${XFORMERS_VERSION}"
 
 # ---------------------------------------------------------------------------
-# 6. flash-attn 2.8.3 (sdist-only on PyPI; compiles ~10 min with ccache hit
-# on rebuild). Cleanup removes the unpacked source tree pip leaves under
-# /tmp/pip-* on success.
+# 6. flash-attn (sdist-only on PyPI; compiles ~10 min, with ccache hit on
+# rebuild).
+#
+# The 2.8.3.post2 sdist still compiles with -std=c++17, but torch>=2.16
+# headers need C++20 (std::strong_ordering in c10/util/intrusive_ptr.h), so a
+# plain `pip install flash-attn` fails. flash-attention's main branch already
+# builds with -std=c++20; apply the same flag to the released sdist. The flag
+# is harmless for older torch. FLASH_ATTENTION_FORCE_BUILD skips the lookup
+# for a prebuilt wheel, which does not exist for this torch/CUDA pair.
 # ---------------------------------------------------------------------------
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=cache,target=/root/.ccache \
-    python -m pip install "flash-attn==2.8.3" --no-build-isolation && \
-    rm -rf /tmp/* /var/tmp/*
+    mkdir -p /tmp/flash-attn && cd /tmp/flash-attn && \
+    python -m pip download --no-deps --no-build-isolation --no-binary flash-attn \
+        "flash-attn==${FLASH_ATTN_VERSION}" && \
+    tar -xzf flash_attn-*.tar.gz --strip-components=1 && \
+    sed -i 's/-std=c++17/-std=c++20/g' setup.py && \
+    FLASH_ATTENTION_FORCE_BUILD=TRUE python -m pip install --no-build-isolation --no-deps . && \
+    cd / && rm -rf /tmp/* /var/tmp/*
 
 # ---------------------------------------------------------------------------
 # 7. Hybrid linear-attention kernels.
 #
 # Required by:
-#   * Qwen3.5 / Qwen3.5-MoE  -- transformers' modeling_qwen3_5 imports
+#   * Qwen3.5 / Qwen3.5-MoE  -- ms-swift's swift/model/models/qwen.py needs
 #                              fla.ops.gated_delta_rule.chunk_gated_delta_rule
-#                              and fla.modules.FusedRMSNormGated. ms-swift's
-#                              swift/model/models/qwen.py raises ImportError
-#                              when --sequence_parallel_size > 1 if missing.
+#                              and fla's causal_conv1d for packing and for
+#                              --sequence_parallel_size > 1; the torch
+#                              fallback ignores packed-sequence boundaries.
+#                              fla>=0.6 moved causal_conv1d to
+#                              fla.modules.causal_conv1d; the fork carries
+#                              upstream's import fix (#10728) for that.
 #   * Mamba family            -- swift/model/models/mamba.py error string
 #                              "Remember installing causal-conv1d>=1.2.0
 #                               and mamba-ssm".
 #
 # tilelang accelerates a subset of fla's ops on Hopper/Blackwell when
-# present; fla detects it at runtime. abi3 wheel ships pre-built so install
-# is instant. We pin to the [conv1d] extra of fla so its dispatch picks up
-# our installed causal-conv1d version.
+# present; fla detects it at runtime. Its version is settled in step 8,
+# where vllm pins it.
 #
-# Inter-dependencies:
-#   - causal-conv1d         -> torch (already installed, cu130).
-#   - mamba-ssm             -> torch + triton>=3.5.0 + causal-conv1d>=1.2.0
-#                              via the [causal-conv1d] extra.
-#   - flash-linear-attention[conv1d] -> causal-conv1d>=1.4.0.
-#   - tilelang              -> torch (abi3 wheel, no compile).
+# mamba-ssm pins tilelang==0.1.8 and apache-tvm-ffi<=0.1.9, which clash with
+# the versions vllm pins, so it is installed with --no-deps; everything it
+# imports (torch, triton, transformers, causal-conv1d, quack-kernels) is
+# provided by the surrounding steps.
+#
+# mamba-ssm's sdist also hard-codes -std=c++17, which torch>=2.16 rejects
+# ("C++20 or later compatible compiler is required to use ATen"), so it gets
+# the same one-flag patch as flash-attn in step 6.
 #
 # Install order:
 #   1. causal-conv1d FIRST (downstream packages need it during build).
-#   2. tilelang (cheap wheel; install before fla so fla auto-detects it).
-#   3. flash-linear-attention[conv1d] and mamba-ssm in either order.
+#   2. flash-linear-attention (pulls fla-core) and mamba-ssm.
 # ---------------------------------------------------------------------------
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=cache,target=/root/.ccache \
     python -m pip install --no-build-isolation \
-        "causal-conv1d>=1.4.0" && \
+        "causal-conv1d>=1.7.0" && \
     python -m pip install \
-        tilelang && \
-    python -m pip install --no-build-isolation \
-        "flash-linear-attention[conv1d]" \
-        mamba-ssm && \
-    rm -rf /tmp/* /var/tmp/* /root/.cache/torch_extensions
+        "flash-linear-attention[conv1d]>=0.6.2" && \
+    mkdir -p /tmp/mamba-ssm && cd /tmp/mamba-ssm && \
+    python -m pip download --no-deps --no-build-isolation --no-binary mamba-ssm mamba-ssm && \
+    tar -xzf mamba_ssm-*.tar.gz --strip-components=1 && \
+    sed -i 's/-std=c++17/-std=c++20/g' setup.py && \
+    python -m pip install --no-build-isolation --no-deps . && \
+    cd / && rm -rf /tmp/* /var/tmp/* /root/.cache/torch_extensions
 
 # ---------------------------------------------------------------------------
-# 8. vllm + lmdeploy (no-deps to keep our torch/transformers pins).
+# 8. vllm + lmdeploy.
 #
-# We install vllm/lmdeploy with --no-deps to prevent their cu12-pinned NVIDIA
-# wheels and over-strict torch upper bounds from clashing with our cu130/torch-
-# 2.11.0 stack. We then explicitly install the runtime deps they actually
-# import at startup so `vllm serve` and lmdeploy's pipelines work out of the
-# box.
+# vllm pins exact torch / torchvision / torchaudio versions (and, through
+# them, CUDA wheels) that differ from this image's. Instead of maintaining a
+# hand-copied list of its other runtime dependencies, read them from the
+# wheel's own metadata, drop the torch family, install the rest under the
+# constraints file, and then install vllm itself with --no-deps. This keeps
+# the list correct for whatever VLLM_VERSION is selected.
 #
-# Skipped on purpose:
-#   * lmdeploy's torch<=2.10 / torchvision<=0.25 / nvidia-*-cu12 pins
-#     (we are on cu130 / torch 2.11),
-#   * lmdeploy's peft<=0.14.0 pin (ms-swift requires peft>=0.11,<0.20).
-# These don't matter at runtime for the LLM inference paths we use; lmdeploy
-# probes them lazily.
+# lmdeploy still caps torch<=2.12.1 and peft<=0.14.0, so it is installed with
+# --no-deps as well, followed by the few runtime deps not already present.
+# lmdeploy probes those capped packages lazily, so the LLM inference paths
+# used here are unaffected.
 # ---------------------------------------------------------------------------
+COPY <<'PY' /usr/local/share/vllm_runtime_requirements.py
+"""Write the runtime requirements of a downloaded vllm wheel, minus the torch family."""
+import glob
+import re
+import sys
+import zipfile
+
+from packaging.requirements import Requirement
+
+wheel_dir, out_path = sys.argv[1:3]
+wheel = glob.glob(f'{wheel_dir}/vllm-*.whl')[0]
+with zipfile.ZipFile(wheel) as zf:
+    metadata = next(n for n in zf.namelist() if n.endswith('.dist-info/METADATA'))
+    lines = zf.read(metadata).decode().splitlines()
+
+skip = {'torch', 'torchvision', 'torchaudio'}
+requirements = []
+for line in lines:
+    if not line.startswith('Requires-Dist:'):
+        continue
+    req = Requirement(line.split(':', 1)[1].strip())
+    if req.marker is not None and not req.marker.evaluate({'extra': ''}):
+        continue
+    if re.sub(r'[-_.]+', '-', req.name).lower() in skip:
+        continue
+    extras = '[' + ','.join(sorted(req.extras)) + ']' if req.extras else ''
+    requirements.append(f'{req.name}{extras}{req.specifier}')
+
+with open(out_path, 'w') as f:
+    f.write('\n'.join(requirements) + '\n')
+print(f'vllm runtime requirements ({len(requirements)}):', *requirements, sep='\n  ')
+PY
+
 RUN --mount=type=cache,target=/root/.cache/pip \
-    # Bump pins to satisfy vllm 0.20.2's strict version requirements where
-    # it doesn't conflict with our other constraints.
-    python -m pip install -U "setuptools>=77.0.3,<81" && \
-    python -m pip install --force-reinstall --no-deps "numba==0.65.0" && \
-    python -m pip install --force-reinstall --no-deps "tilelang==0.1.9" && \
-    # Install vllm/lmdeploy themselves without their dependency closures.
-    python -m pip install --no-deps --no-build-isolation \
-        "vllm==0.20.2" \
-        "lmdeploy==0.13.0" \
-        "flashinfer-python==0.6.8.post1" \
-        "flashinfer-cubin==0.6.8.post1" && \
-    # vllm's runtime imports: structured-output / quantization / observability.
-    python -m pip install \
-        "compressed-tensors==0.15.0.1" \
-        "lm-format-enforcer==0.11.3" \
-        "llguidance>=1.3.0,<1.4.0" \
-        "outlines_core==0.2.14" \
-        "diskcache==5.6.3" \
-        "lark==1.2.2" \
-        "xgrammar>=0.1.32,<1.0.0" \
-        "depyf==0.20.0" \
-        "apache-tvm-ffi==0.1.9" \
-        "fastsafetensors>=0.2.2" \
-        "mistral_common[image]>=1.11.0" \
-        "opencv-python-headless>=4.13.0" \
-        "gguf>=0.17.0" \
-        "openai-harmony>=0.0.3" \
-        "anthropic>=0.71.0" \
-        "model-hosting-container-standards>=0.1.13,<1.0.0" \
-        mcp \
-        "prometheus-fastapi-instrumentator>=7.0.0" \
-        "opentelemetry-sdk>=1.27.0" \
-        "opentelemetry-api>=1.27.0" \
-        "opentelemetry-exporter-otlp>=1.27.0" \
-        "opentelemetry-semantic-conventions-ai>=0.4.1" \
-        cachetools blake3 pybase64 cbor2 ijson setproctitle \
-        python-json-logger msgspec partial-json-parser \
-        outlines fairscale cloudpickle pyzmq && \
-    # Hopper/Blackwell-only kernels vllm dispatches to when available. These
-    # are heavy (~2 GB combined) but enable serving fp8 / fp4 paths.
-    python -m pip install \
-        "nvidia-cudnn-frontend>=1.13.0,<1.19.0" \
-        "nvidia-cutlass-dsl>=4.4.2" \
-        "quack-kernels>=0.3.3" && \
-    # lmdeploy runtime deps not already pulled in for vllm above.
-    python -m pip install \
-        fire mmengine-lite shortuuid
+    mkdir -p /tmp/vllm && \
+    python -m pip download --no-deps -d /tmp/vllm "vllm==${VLLM_VERSION}" && \
+    python /usr/local/share/vllm_runtime_requirements.py /tmp/vllm /tmp/vllm/requirements.txt && \
+    python -m pip install -r /tmp/vllm/requirements.txt && \
+    python -m pip install --no-deps /tmp/vllm/vllm-*.whl && \
+    python -m pip install --no-deps "lmdeploy==${LMDEPLOY_VERSION}" && \
+    python -m pip install fire mmengine-lite shortuuid && \
+    rm -rf /tmp/* /var/tmp/*
 
 # ---------------------------------------------------------------------------
 # 9. Multimodal preprocessor + media-codec stack.
@@ -307,7 +382,6 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # emu3, omni-speech. Layer those in a per-model derived Dockerfile.
 # ---------------------------------------------------------------------------
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python -m pip install --ignore-installed blinker && \
     python -m pip install \
         keye-vl-utils \
         minicpmo \
@@ -318,22 +392,35 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         audioread \
         nagisa soynlp sox flask pytz && \
     # qwen-asr pins transformers==4.57.6 and accelerate==1.12.0, which would
-    # downgrade our installed versions. Install with --no-deps; its other
-    # runtime deps (nagisa, soynlp, sox, flask, pytz) are pulled above without
-    # the strict pins, and gradio/librosa/soundfile/qwen-omni-utils are
-    # already present from earlier steps.
+    # fight the constraints file. Install with --no-deps; its other runtime
+    # deps (nagisa, soynlp, sox, flask, pytz) are pulled above without the
+    # strict pins, and gradio/librosa/soundfile/qwen-omni-utils are already
+    # present from earlier steps.
     python -m pip install --no-deps qwen-asr
 
 # ---------------------------------------------------------------------------
 # 10. ms-swift fork at the multiturn-sft branch.
 # Installed in editable mode so users can patch swift/template/* at runtime
 # (e.g. by mounting a different branch of the fork over /opt/ms-swift).
+#
+# swift is installed with --no-deps (its dependencies are already present)
+# so pip does not re-resolve datasets, and datasets is then forced to
+# DATASETS_VERSION with --no-deps. See the header: the resolver otherwise
+# settles on datasets 4.1.1, which lacks datasets.features.Json.
 # ---------------------------------------------------------------------------
 ARG SWIFT_REPO=https://github.com/iNeil77/ms-swift.git
 # SWIFT_REF accepts a branch name, tag, or full commit SHA. The clone uses a
 # detect-and-fetch pattern: try a shallow branch/tag clone first, fall back to
 # fetching a specific revision (works for arbitrary commit SHAs).
-ARG SWIFT_REF=v4.2.0-multiturn-sft
+ARG SWIFT_REF=v4.6.2-multiturn-sft
+# SWIFT_ORIGIN (optional) is the remote URL recorded in the image's checkout
+# when the build clones from somewhere else, e.g. a mirror or a local
+# `git daemon` serving a branch that is not pushed yet:
+#   git daemon --listen=127.0.0.1 --base-path=$(dirname $PWD) --export-all $PWD &
+#   docker buildx build --network=host \
+#       --build-arg SWIFT_REPO=git://127.0.0.1:9418/ms-swift \
+#       --build-arg SWIFT_ORIGIN=https://github.com/iNeil77/ms-swift.git ...
+ARG SWIFT_ORIGIN=
 RUN --mount=type=cache,target=/root/.cache/pip \
     if git clone --depth 1 --branch ${SWIFT_REF} ${SWIFT_REPO} /opt/ms-swift 2>/dev/null; then \
         echo "Cloned ${SWIFT_REF} as branch/tag"; \
@@ -347,12 +434,17 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         git checkout FETCH_HEAD; \
     fi && \
     cd /opt/ms-swift && \
-    python -m pip install -e . && \
-    python -c "from swift.template.register import TEMPLATE_MAPPING; \
+    if [ -n "${SWIFT_ORIGIN}" ]; then git remote set-url origin "${SWIFT_ORIGIN}"; fi && \
+    python -m pip install --no-deps -e . && \
+    python -m pip install --no-deps "datasets==${DATASETS_VERSION}" && \
+    python -c "from datasets.features import Json, List; \
+               from swift.template.register import TEMPLATE_MAPPING; \
                from swift.agent_template import agent_template_map; \
+               from swift.model.register import MODEL_MAPPING; \
                assert 'octolong' in TEMPLATE_MAPPING, 'octolong template not registered'; \
                assert 'octolong' in agent_template_map, 'octolong agent_template not registered'; \
-               print('octolong template + agent_template registered OK')"
+               assert 'qwen3_5_text' in MODEL_MAPPING, 'qwen3_5_text model_type not registered'; \
+               print('octolong template + agent_template + qwen3_5_text registered OK')"
 
 # ---------------------------------------------------------------------------
 # 11. Final cleanup pass.
@@ -361,8 +453,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # prevent it but belt-and-suspenders), wipe /tmp and /var/tmp, and remove
 # any stray torch JIT extension caches that source builds may have left.
 # ---------------------------------------------------------------------------
-RUN find /usr/local/lib/python3.12 -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true ; \
-    find /usr/local/lib/python3.12 -name "*.pyc" -delete 2>/dev/null || true ; \
+RUN find /opt/venv/lib/python3.12 -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true ; \
+    find /opt/venv/lib/python3.12 -name "*.pyc" -delete 2>/dev/null || true ; \
     rm -rf \
         /root/.cache/pip \
         /root/.cache/torch_extensions \
