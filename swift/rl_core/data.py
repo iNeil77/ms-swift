@@ -364,6 +364,24 @@ class GKDSample(OnPolicySample):
     def is_text_row(self) -> bool:
         return is_text_row(self.distill)
 
+    @property
+    def is_pre_encoded(self) -> bool:
+        """A row of a cached (tokenized) dataset: token ids are given, there are no messages."""
+        return self.encoded is not None and not self.messages
+
+    @classmethod
+    def from_row(cls, row: Dict[str, Any]) -> 'GKDSample':
+        if row.get('input_ids') is not None and not row.get('messages'):
+            # Already tokenized (``--cached_dataset``): nothing to generate from or to build a
+            # teacher view of, so it is a regular-text row trained on its own tokens. The token
+            # lists are not copied; nothing mutates them.
+            encoded = {k: row[k] for k in ('input_ids', 'labels', 'loss_scale') if row.get(k) is not None}
+            encoded.setdefault('labels', encoded['input_ids'])
+            encoded['length'] = len(encoded['input_ids'])
+            extra = {k: row[k] for k in ('_pack', 'dataset') if row.get(k) is not None}
+            return cls(messages=[], encoded=encoded, distill=False, extra=extra)
+        return super().from_row(row)
+
 
 @dataclass
 class GKDBatch:

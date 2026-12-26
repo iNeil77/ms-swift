@@ -22,6 +22,7 @@ from swift.rl_core.data import GKDBatch, GKDSample, is_text_row
 from swift.rlhf_trainers.gkd_helpers import (assemble_teacher_output, build_teacher_requests, encode_gkd_samples,
                                              fetch_teacher_parsed_by_routing)
 from swift.rlhf_trainers.gkd_loss import DataSource, TeacherOutput, cross_entropy_sum, gkd_loss
+from swift.rlhf_trainers.gkd_packing import PACK_ID_KEY, PACKED_ROWS_KEY, is_pre_encoded
 from swift.sequence_parallel import sequence_parallel
 from swift.template import TemplateInputs
 from swift.trainers import SwiftMixin, disable_gradient_checkpointing
@@ -767,11 +768,25 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
             self._data_source = DataSource.DATASET
 
         on_policy = self._data_source == DataSource.STUDENT
-        if self.template.truncation_strategy == 'raise':
+        if inputs and isinstance(inputs[0], dict) and PACKED_ROWS_KEY in inputs[0]:
+            # `--packing`: each item is a pack of rows sized to the token budget. The rows were
+            # already measured (and over-long ones dropped) when the packs were built.
+            rank = self.accelerator.process_index
+            inputs = [{
+                **row, PACK_ID_KEY: f'{rank}:{k}'
+            } for k, item in enumerate(inputs) for row in item[PACKED_ROWS_KEY]]
+        elif self.template.truncation_strategy == 'raise':
             # Regular-text rows are always trained on their own response, so it is kept for them
             # even on on-policy steps. Evaluated per row because resampling may swap rows.
+            # Rows of a cached dataset are already tokenized and are passed through untouched.
             strip_response = (lambda row: not is_text_row(row.get('distill'))) if on_policy else False
-            inputs = self.resample_encode_failed_inputs(inputs, strip_response=strip_response)
+            raw_idx = [i for i, row in enumerate(inputs) if not (isinstance(row, dict) and is_pre_encoded(row))]
+            if raw_idx:
+                checked = self.resample_encode_failed_inputs([inputs[i] for i in raw_idx],
+                                                             strip_response=strip_response)
+                inputs = list(inputs)
+                for i, row in zip(raw_idx, checked):
+                    inputs[i] = row
         samples = self.to_samples(inputs)
 
         if on_policy:
@@ -785,6 +800,24 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
                     samples[i] = sample
                 self._log_student_completions(generated)
         return samples
+
+    def split_by_mini_batches(self, samples: List[GKDSample]) -> List[List[GKDSample]]:
+        """With `--packing`, every pack is one micro-batch; otherwise rows are split evenly as usual."""
+        if not samples or not self.model.training or samples[0].extra.get(PACK_ID_KEY) is None:
+            return super().split_by_mini_batches(samples)
+        if self._sp_size > 1:
+            # Every rank of the group brings its own packs; all of them work through the same list.
+            gathered = [None] * sequence_parallel.sp_world_size
+            dist.all_gather_object(gathered, samples, group=sequence_parallel.sp_group)
+            samples = [sample for rank_samples in gathered for sample in rank_samples]
+        chunks, last = [], None
+        for sample in samples:
+            pack = sample.extra[PACK_ID_KEY]
+            if pack != last:
+                chunks.append([])
+                last = pack
+            chunks[-1].append(sample)
+        return chunks
 
     def _score_completions(self, samples: List[GKDSample]) -> List[GKDSample]:
         """GKD has no reward scoring; teacher signals are filled in ``_postprocess_batch``."""

@@ -783,6 +783,16 @@ class RLHFArguments(TeacherModelArguments, GRPOArguments, PPOArguments, RewardMo
         if self.text_alpha < 0:
             raise ValueError(f'text_alpha must be non-negative, got {self.text_alpha}')
 
+        if self.packing:
+            if self.per_device_train_batch_size != 1:
+                raise ValueError('GKD with --packing true takes one pack per step: set '
+                                 '--per_device_train_batch_size 1 and size the packs with --max_length / '
+                                 '--packing_length.')
+            if self.packing_length is None and self.max_length is None:
+                raise ValueError('GKD with --packing true needs --packing_length or --max_length.')
+            if self.streaming:
+                raise ValueError('GKD with --packing true does not support streaming datasets.')
+
         if self.sequence_parallel_size > 1:
             # Under sequence parallel each rank holds one shard of the sequence; the GKD loss is
             # then computed from hidden states with the fused Liger kernels on packed sequences.

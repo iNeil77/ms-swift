@@ -172,3 +172,46 @@ def test_resample_strips_responses_per_row():
     assert [len(row['messages']) for row in resample_encode_failed_inputs(template, iter([]), rows())] == [1, 1, 1]
     kept = resample_encode_failed_inputs(template, iter([]), rows(), strip_response=False)
     assert [len(row['messages']) for row in kept] == [2, 2, 2]
+
+
+def test_pack_indices_respects_both_budgets():
+    from swift.rlhf_trainers.gkd_packing import pack_indices
+
+    # (student, teacher): distilled rows are longer for the teacher, text rows cost the teacher nothing
+    lengths = [(40, 90), (30, 60), (50, 0), (20, 0), (10, 35), (200, 0), (5, 150), (-1, -1), (60, 0)]
+    packs, dropped = pack_indices(lengths, budget=100)
+    assert sorted(dropped) == [5, 6, 7]  # over budget on their own, or not encodable
+    assert sorted(i for pack in packs for i in pack) == [0, 1, 2, 3, 4, 8]
+    for pack in packs:
+        assert sum(lengths[i][0] for i in pack) <= 100 and sum(lengths[i][1] for i in pack) <= 100
+    # text rows fill the student budget that the teacher-bound packs leave free
+    assert any({0, 2} <= set(pack) or {0, 8} <= set(pack) for pack in packs)
+
+
+def test_cached_rows_are_measured_without_tokenizing_and_packed():
+    from datasets import Dataset
+
+    from swift.rlhf_trainers.gkd_packing import PACKED_ROWS_KEY, GKDPackingDataset, compute_lengths
+
+    messages = [dict(role='user', content='q'), dict(role='assistant', content='a')]
+    dataset = Dataset.from_list([dict(messages=messages, lengths=[n], distill=False) for n in (30, 50, 40, 70)])
+
+    class NoTokenizer:  # any attempt to encode fails the test
+
+        def encode(self, *args, **kwargs):
+            raise AssertionError('cached regular-text rows must not be tokenized')
+
+    assert compute_lengths(dataset, NoTokenizer()) == [(30, 0), (50, 0), (40, 0), (70, 0)]
+    packed = GKDPackingDataset.from_dataset(dataset, NoTokenizer(), packing_length=100)
+    assert sorted(len(packed[i][PACKED_ROWS_KEY]) for i in range(len(packed))) == [2, 2]
+    assert sorted(row['lengths'][0] for i in range(len(packed))
+                  for row in packed[i][PACKED_ROWS_KEY]) == [30, 40, 50, 70]
+
+
+def test_tokenized_rows_become_regular_text_samples():
+    row = {'input_ids': [1, 2, 3, 4], 'labels': [-100, 2, 3, 4], 'messages': None, '_pack': '0:3'}
+    sample = GKDSample.from_row(row)
+    assert sample.is_pre_encoded and sample.is_text_row and not sample.build_teacher_view()
+    assert sample.encoded == {'input_ids': [1, 2, 3, 4], 'labels': [-100, 2, 3, 4], 'length': 4}
+    assert sample.extra['_pack'] == '0:3'
+    assert not GKDSample.from_row({'messages': [dict(role='user', content='q')]}).is_pre_encoded

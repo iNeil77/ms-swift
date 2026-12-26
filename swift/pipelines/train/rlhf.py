@@ -13,7 +13,7 @@ from swift.tuner_plugin import Tuner, tuners_map
 from swift.tuners import Swift
 from swift.utils import (HfConfigFactory, disable_deepspeed_zero3, get_logger, get_model_parameter_info,
                          safe_snapshot_download)
-from ..utils import prepare_adapter
+from ..utils import get_cached_dataset, prepare_adapter
 from .kto import prepare_kto_dataset
 from .sft import SwiftSft
 
@@ -227,6 +227,55 @@ class SwiftRLHF(SwiftSft):
         datasets = [chord_sft_dataset, None]
         datasets = self._post_process_datasets(datasets)
         return datasets
+
+    @staticmethod
+    def _mark_cached_text_rows(dataset):
+        """GKD: rows of a cached dataset that carry no teacher view are regular-text rows.
+
+        A cached dataset is typically plain SFT / pre-training data. Unless its rows say otherwise
+        (a ``distill`` or ``teacher_prompt`` column), they are trained with cross-entropy only.
+        """
+        columns = dataset.column_names
+        if 'distill' in columns or 'teacher_prompt' in columns:
+            return dataset
+        logger.info(f'GKD: {len(dataset)} cached rows have no `distill` / `teacher_prompt` column and are '
+                    'used as regular-text rows (cross-entropy only).')
+        return dataset.add_column('distill', [False] * len(dataset))
+
+    def _prepare_dataset(self):
+        args = self.args
+        if args.rlhf_type != 'gkd':
+            return super()._prepare_dataset()
+        # Same steps as the base pipeline for rollout trainers (rows stay raw; encoding is deferred
+        # to training), plus the two GKD-specific ones: cached rows without a teacher view become
+        # regular-text rows, and `--packing` groups rows by the token lengths of both views.
+        train_datasets, val_datasets = [], []
+        if args.cached_dataset or args.cached_val_dataset:
+            assert not args.streaming, 'Cached dataset does not support streaming.'
+            cached_train, cached_val = get_cached_dataset(args)
+            train_datasets += [self._mark_cached_text_rows(dataset) for dataset in cached_train]
+            val_datasets += [self._mark_cached_text_rows(dataset) for dataset in cached_val]
+        if args.dataset or args.val_dataset:
+            train_dataset, val_dataset = self._get_dataset()
+            train_dataset, val_dataset = self._encode_dataset(train_dataset, val_dataset, pre_process=False)
+            if train_dataset is not None:
+                train_datasets.append(train_dataset)
+            if val_dataset is not None:
+                val_datasets.append(val_dataset)
+        train_dataset = DatasetLoader.concat_datasets(train_datasets)
+        val_dataset = DatasetLoader.concat_datasets(val_datasets)
+        logger.info(f'train_dataset: {train_dataset}')
+        logger.info(f'val_dataset: {val_dataset}')
+        if args.packing and train_dataset is not None:
+            from swift.rlhf_trainers.gkd_packing import GKDPackingDataset
+            train_dataset = GKDPackingDataset.from_dataset(
+                train_dataset,
+                self.template,
+                packing_length=args.packing_length or args.max_length,
+                generation_reserve=args.max_completion_length if args.lmbda > 0 else 0,
+                num_proc=args.packing_num_proc,
+                load_from_cache_file=args.load_from_cache_file)
+        return [train_dataset, val_dataset]
 
     def _get_trainer_kwargs(self):
         trainer_kwargs = {}

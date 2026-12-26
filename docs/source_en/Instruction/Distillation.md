@@ -435,12 +435,18 @@ The loss values and gradients are the same as without the flag (agreement to abo
 
 **Long sequences: Ulysses sequence parallel**
 
-`--sequence_parallel_size N` works with GKD when the fused loss is on (`--use_liger_kernel true`) and sequences are packed (`--padding_free true`). The `--per_device_train_batch_size` rows of a step are concatenated into one sequence that the N ranks of a group share, one shard each; set it so that the rows add up to the sequence length you want (`--max_length` still bounds each row).
+`--sequence_parallel_size N` works with GKD when the fused loss is on (`--use_liger_kernel true`) and sequences are packed (`--padding_free true`). The rows of a step, one pack with `--packing true` or otherwise `--per_device_train_batch_size` rows, are concatenated into one sequence that the N ranks of a group share, one shard each.
 
 - The teacher usually sees a longer sequence than the student, so its shard boundaries fall elsewhere. Its hidden states at the supervised positions are gathered across the group and re-split to line up with each rank's student tokens; only hidden states cross ranks, never logits.
 - As in GRPO, the rows of a group are consumed over N times as many micro-steps and `gradient_accumulation_steps` is multiplied by N internally, so the effective batch per optimizer step is unchanged.
 - Combines with FSDP2, multi-node `torchrun`, the EMA teacher, regular-text rows, on-policy steps and evaluation. A 2-GPU Ulysses run reproduces a 2-GPU DDP run of the non-fused loss.
-- Only Ulysses is supported: N must divide the number of key/value heads, otherwise the run would need ring attention and is rejected. `--teacher_model_server`, `--gkd_logits_topk`, `--packing` and `--cached_dataset` are not available in GKD; rows are read raw and tokenized on the fly.
+- Only Ulysses is supported: N must divide the number of key/value heads, otherwise the run would need ring attention and is rejected. `--teacher_model_server` and `--gkd_logits_topk` are not available with sequence parallel.
+
+**Packing and cached datasets**
+
+`--packing true` (with `--per_device_train_batch_size 1`) groups rows into packs of up to `--packing_length` tokens (default `--max_length`), one pack per step. A distilled row has two lengths, as the student sees it and as the teacher sees it, and both the student sequence and the teacher sequence of a pack stay within the budget; regular-text rows cost the teacher nothing and fill the room left in the student sequence. When `--lmbda > 0`, `--max_completion_length` tokens are reserved per distilled row so that a sampled response still fits. Rows that cannot be encoded or exceed the budget on their own are dropped, as with `--truncation_strategy delete`. Row lengths are measured once at start-up with `--packing_num_proc` workers. The evaluation set is not packed.
+
+`--cached_dataset` (from `swift export --to_cached_dataset`) is accepted next to `--dataset`. A cache stores the preprocessed messages and their token lengths, not token ids, so it works for on-policy steps as well: nothing about the responses is fixed in advance, generation still starts from the cached messages. Its benefit is that preprocessing is skipped and, for regular-text rows, the stored lengths are used for packing without tokenizing. Cached rows that have neither a `teacher_prompt` nor a `distill` column are used as regular-text rows (cross-entropy only); to cache distilled rows, export them with their `teacher_prompt`.
 
 See [examples/train/rlhf/gkd/long_context_mixed.sh](https://github.com/modelscope/ms-swift/tree/main/examples/train/rlhf/gkd/long_context_mixed.sh).
 

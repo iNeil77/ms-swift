@@ -67,8 +67,11 @@ def encode_gkd_samples(
             has_opsd = True
 
     for s in samples:
-        encoded = encode_sample(s, template)
-        encoded.pop('_extra_kwargs', None)
+        if getattr(s, 'is_pre_encoded', False):
+            encoded = dict(s.encoded)  # row of a cached dataset: already tokenized
+        else:
+            encoded = encode_sample(s, template)
+            encoded.pop('_extra_kwargs', None)
         student_encoded_list.append(encoded)
 
         # Only rows that carry a teacher view get a separate teacher encoding. A batch may mix

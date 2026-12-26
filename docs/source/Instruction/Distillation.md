@@ -442,12 +442,18 @@ $$
 
 **长序列：Ulysses 序列并行**
 
-开启融合损失（`--use_liger_kernel true`）并使用拼接序列（`--padding_free true`）时，GKD 支持 `--sequence_parallel_size N`。每一步的 `--per_device_train_batch_size` 条样本被拼接成一条序列，由同一组的 N 个 rank 各处理一段；请据此设置条数以得到期望的序列长度（`--max_length` 仍限制单条样本）。
+开启融合损失（`--use_liger_kernel true`）并使用拼接序列（`--padding_free true`）时，GKD 支持 `--sequence_parallel_size N`。每一步的样本（`--packing true` 时为一个 pack，否则为 `--per_device_train_batch_size` 条）被拼接成一条序列，由同一组的 N 个 rank 各处理一段。
 
 - 教师看到的序列通常比学生长，分片边界不同。因此会在组内汇集教师在监督位置上的隐状态并重新切分，使其与每个 rank 上的学生 token 对齐；跨 rank 传输的只有隐状态，没有 logits。
 - 与 GRPO 相同，一个组的样本会在 N 倍的 micro-step 中消费，`gradient_accumulation_steps` 在内部乘以 N，因此每个优化步的有效 batch 不变。
 - 可与 FSDP2、多节点 `torchrun`、EMA 教师、普通文本样本、在线采样步以及评估同时使用。2 卡 Ulysses 的结果与 2 卡 DDP 下非融合损失的结果一致。
-- 仅支持 Ulysses：N 必须能整除 key/value 头数，否则需要 ring attention，会直接报错。GKD 不支持 `--teacher_model_server`、`--gkd_logits_topk`、`--packing` 和 `--cached_dataset`；样本以原始形式读取并在线分词。
+- 仅支持 Ulysses：N 必须能整除 key/value 头数，否则需要 ring attention，会直接报错。序列并行下不支持 `--teacher_model_server` 和 `--gkd_logits_topk`。
+
+**Packing 与缓存数据集**
+
+`--packing true`（配合 `--per_device_train_batch_size 1`）会把样本组合成不超过 `--packing_length`（默认 `--max_length`）个 token 的 pack，每步一个 pack。蒸馏样本有两个长度：学生视角和教师视角，pack 的学生序列与教师序列都不会超过预算；普通文本样本不占用教师序列，用来填充学生序列的剩余空间。当 `--lmbda > 0` 时，每条蒸馏样本预留 `--max_completion_length` 个 token，保证采样得到的回复也能放下。无法编码或单条即超出预算的样本会被丢弃，与 `--truncation_strategy delete` 一致。样本长度在启动时用 `--packing_num_proc` 个进程统计一次。验证集不做 packing。
+
+`--cached_dataset`（由 `swift export --to_cached_dataset` 生成）可以与 `--dataset` 一起使用。缓存保存的是预处理后的 messages 及其 token 长度，而不是 token id，因此同样适用于在线采样步：回复并没有被提前固定，生成仍然从缓存的 messages 出发。其作用是跳过预处理，并且对普通文本样本直接使用缓存的长度做 packing 而无需分词。既没有 `teacher_prompt` 也没有 `distill` 列的缓存样本按普通文本样本处理（仅交叉熵）；如需缓存蒸馏样本，导出时保留 `teacher_prompt` 即可。
 
 参考 [examples/train/rlhf/gkd/long_context_mixed.sh](https://github.com/modelscope/ms-swift/tree/main/examples/train/rlhf/gkd/long_context_mixed.sh)。
 
