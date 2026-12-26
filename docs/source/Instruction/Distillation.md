@@ -440,6 +440,17 @@ $$
 
 损失值与梯度和不开启该选项时一致（float32 下相差约 1e-6）。损失部分的显存不再随监督 token 数增长：在 4 条约 5K token 的样本（Qwen3-0.6B，词表 152K，一半为蒸馏样本）上，峰值显存从 135 GiB 降至 34 GiB，单步耗时减少约 18%。注意该选项同时会把模型的 RMSNorm / MLP / RoPE 换成 Liger 算子，bf16 下的数值会有细微变化。
 
+**长序列：Ulysses 序列并行**
+
+开启融合损失（`--use_liger_kernel true`）并使用拼接序列（`--padding_free true`）时，GKD 支持 `--sequence_parallel_size N`。每一步的 `--per_device_train_batch_size` 条样本被拼接成一条序列，由同一组的 N 个 rank 各处理一段；请据此设置条数以得到期望的序列长度（`--max_length` 仍限制单条样本）。
+
+- 教师看到的序列通常比学生长，分片边界不同。因此会在组内汇集教师在监督位置上的隐状态并重新切分，使其与每个 rank 上的学生 token 对齐；跨 rank 传输的只有隐状态，没有 logits。
+- 与 GRPO 相同，一个组的样本会在 N 倍的 micro-step 中消费，`gradient_accumulation_steps` 在内部乘以 N，因此每个优化步的有效 batch 不变。
+- 可与 FSDP2、多节点 `torchrun`、EMA 教师、普通文本样本、在线采样步以及评估同时使用。2 卡 Ulysses 的结果与 2 卡 DDP 下非融合损失的结果一致。
+- 仅支持 Ulysses：N 必须能整除 key/value 头数，否则需要 ring attention，会直接报错。GKD 不支持 `--teacher_model_server`、`--gkd_logits_topk`、`--packing` 和 `--cached_dataset`；样本以原始形式读取并在线分词。
+
+参考 [examples/train/rlhf/gkd/long_context_mixed.sh](https://github.com/modelscope/ms-swift/tree/main/examples/train/rlhf/gkd/long_context_mixed.sh)。
+
 **示例：EMA 教师的 OPSD，一半步数在线采样，并混合普通文本**
 
 ```bash

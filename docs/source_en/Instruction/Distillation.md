@@ -433,6 +433,17 @@ With `--use_liger_kernel true` the KD, SFT and text terms are computed from the 
 
 The loss values and gradients are the same as without the flag (agreement to about 1e-6 in float32). The memory needed by the loss no longer grows with the number of supervised tokens: on batches of 4 rows of about 5K tokens (Qwen3-0.6B, vocabulary 152K, half of the rows distilled) peak memory went from 135 GiB to 34 GiB and the step time dropped by about 18%. Note that the flag also switches the model's RMSNorm / MLP / RoPE to Liger kernels, which shifts bf16 results slightly.
 
+**Long sequences: Ulysses sequence parallel**
+
+`--sequence_parallel_size N` works with GKD when the fused loss is on (`--use_liger_kernel true`) and sequences are packed (`--padding_free true`). The `--per_device_train_batch_size` rows of a step are concatenated into one sequence that the N ranks of a group share, one shard each; set it so that the rows add up to the sequence length you want (`--max_length` still bounds each row).
+
+- The teacher usually sees a longer sequence than the student, so its shard boundaries fall elsewhere. Its hidden states at the supervised positions are gathered across the group and re-split to line up with each rank's student tokens; only hidden states cross ranks, never logits.
+- As in GRPO, the rows of a group are consumed over N times as many micro-steps and `gradient_accumulation_steps` is multiplied by N internally, so the effective batch per optimizer step is unchanged.
+- Combines with FSDP2, multi-node `torchrun`, the EMA teacher, regular-text rows, on-policy steps and evaluation. A 2-GPU Ulysses run reproduces a 2-GPU DDP run of the non-fused loss.
+- Only Ulysses is supported: N must divide the number of key/value heads, otherwise the run would need ring attention and is rejected. `--teacher_model_server`, `--gkd_logits_topk`, `--packing` and `--cached_dataset` are not available in GKD; rows are read raw and tokenized on the fly.
+
+See [examples/train/rlhf/gkd/long_context_mixed.sh](https://github.com/modelscope/ms-swift/tree/main/examples/train/rlhf/gkd/long_context_mixed.sh).
+
 **Example: OPSD with an EMA teacher, half the steps on-policy, mixed with plain text**
 
 ```bash

@@ -726,7 +726,7 @@ class RLHFArguments(TeacherModelArguments, GRPOArguments, PPOArguments, RewardMo
 
     def _check_sequence_parallel(self):
         if self.sequence_parallel_size > 1:
-            supported_types = ['grpo', 'dpo']
+            supported_types = ['grpo', 'dpo', 'gkd']
             if self.rlhf_type not in supported_types:
                 raise NotImplementedError(
                     f"The current rlhf_type '{self.rlhf_type}' does not support sequence_parallel. "
@@ -782,6 +782,16 @@ class RLHFArguments(TeacherModelArguments, GRPOArguments, PPOArguments, RewardMo
 
         if self.text_alpha < 0:
             raise ValueError(f'text_alpha must be non-negative, got {self.text_alpha}')
+
+        if self.sequence_parallel_size > 1:
+            # Under sequence parallel each rank holds one shard of the sequence; the GKD loss is
+            # then computed from hidden states with the fused Liger kernels on packed sequences.
+            if not self.use_liger_kernel:
+                raise ValueError('GKD with sequence_parallel_size > 1 requires --use_liger_kernel true.')
+            if not self.padding_free:
+                raise ValueError('GKD with sequence_parallel_size > 1 requires --padding_free true.')
+            if self.teacher_model_server is not None:
+                raise ValueError('GKD with sequence_parallel_size > 1 does not support teacher_model_server.')
 
         # EMA teacher: a momentum copy of the student, so it excludes every other teacher source.
         if self.teacher_ema_decay is not None:

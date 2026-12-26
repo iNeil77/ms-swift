@@ -4,6 +4,7 @@ import inspect
 import os
 import random
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 import trl
@@ -21,6 +22,7 @@ from swift.rl_core.data import GKDBatch, GKDSample, is_text_row
 from swift.rlhf_trainers.gkd_helpers import (assemble_teacher_output, build_teacher_requests, encode_gkd_samples,
                                              fetch_teacher_parsed_by_routing)
 from swift.rlhf_trainers.gkd_loss import DataSource, TeacherOutput, cross_entropy_sum, gkd_loss
+from swift.sequence_parallel import sequence_parallel
 from swift.template import TemplateInputs
 from swift.trainers import SwiftMixin, disable_gradient_checkpointing
 from swift.utils import (JsonlWriter, get_logger, is_swanlab_available, is_wandb_available, remove_response,
@@ -171,6 +173,48 @@ def trim_token_mask(mask: torch.Tensor, full_labels: torch.Tensor, inputs: Dict[
     return mask[:, -logits_to_keep:]
 
 
+def sp_local_targets(inputs: Dict[str, Any], token_mask: Optional[torch.Tensor] = None):
+    """Point sequence parallel at ``inputs`` and return this rank's targets for it.
+
+    Returns the shard of the next-token labels held by this rank (already shifted, as in the
+    SFT sequence-parallel path) and, if given, the matching shard of ``token_mask``. The module
+    level sequence-parallel state is left describing ``inputs``, which is what the model's
+    pre-forward hook reads to split the sequence.
+    """
+    position_ids = inputs.get('text_position_ids')
+    if position_ids is None:
+        position_ids = inputs['position_ids']
+    sequence_parallel.extra_kwargs['text_position_ids'] = position_ids.clone()
+    sequence_parallel.extra_kwargs['input_ids'] = inputs['input_ids'].clone()
+    mask = None if token_mask is None else token_mask.to(torch.float32)
+    # `loss_scale` is padded, shifted and split exactly like the labels, so it carries the mask.
+    _, _, labels, _, _, mask, _ = sequence_parallel.pad_and_split_inputs(
+        None, None, inputs['labels'], None, None, mask, real_position_ids=position_ids)
+    return labels, (None if mask is None else mask > 0.5)
+
+
+def sp_gather_rows(rows: torch.Tensor) -> torch.Tensor:
+    """Concatenate ``[n_rank, H]`` row blocks from every rank of the sequence-parallel group, in rank order."""
+    group, size, rank = sequence_parallel.sp_group, sequence_parallel.sp_world_size, sequence_parallel.sp_rank
+    counts = torch.zeros(size, dtype=torch.long, device=rows.device)
+    counts[rank] = rows.shape[0]
+    dist.all_reduce(counts, group=group)
+    padded = rows.new_zeros((int(counts.max()), rows.shape[1]))
+    padded[:rows.shape[0]] = rows
+    gathered = [torch.empty_like(padded) for _ in range(size)]
+    dist.all_gather(gathered, padded, group=group)
+    return torch.cat([block[:int(count)] for block, count in zip(gathered, counts)])
+
+
+def sp_rank_offset(count: torch.Tensor) -> int:
+    """Number of items held by the lower ranks of the sequence-parallel group, given this rank's ``count``."""
+    size, rank = sequence_parallel.sp_world_size, sequence_parallel.sp_rank
+    counts = torch.zeros(size, dtype=torch.long, device=count.device)
+    counts[rank] = count
+    dist.all_reduce(counts, group=sequence_parallel.sp_group)
+    return int(counts[:rank].sum())
+
+
 class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
 
     sample_cls = GKDSample
@@ -211,6 +255,21 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
         self._step = 0
         self._buffered_inputs = None
 
+        # Sequence parallel: every rank of a group works on the same micro-batch, one shard each.
+        # As in GRPO, the rows of the whole group are gathered and consumed over `sp` times as
+        # many micro-steps, with gradient accumulation scaled to keep the effective batch.
+        self._sp_size = 1
+        if self.template.sequence_parallel_size > 1:
+            if sequence_parallel.rp_world_size > 1:
+                raise NotImplementedError(
+                    'GKD supports Ulysses sequence parallel only. sequence_parallel_size='
+                    f'{sequence_parallel.world_size} with {sequence_parallel.num_heads} attention heads needs ring '
+                    f'attention (rp_world_size={sequence_parallel.rp_world_size}); use a size that divides the heads.')
+            if not self.use_liger_gkd_loss:
+                raise ValueError('GKD with sequence parallel requires the fused loss (--use_liger_kernel true).')
+            self._sp_size = sequence_parallel.world_size
+            self.args.gradient_accumulation_steps = self.args.gradient_accumulation_steps * self._sp_size
+
     def _get_data_collator(self, args, template):
         return identity_data_collator
 
@@ -219,7 +278,7 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
             data_source=train_dataset or self.train_dataset,
             mini_repeat_count=1,
             batch_size=self.args.generation_batch_size,
-            repeat_count=self.args.steps_per_generation,
+            repeat_count=self.args.steps_per_generation * max(1, self.template.sequence_parallel_size),
             shuffle=getattr(self, 'shuffle_dataset', True),
             seed=self.args.seed,
         )
@@ -381,7 +440,7 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
             unwrapped_student = self.accelerator.unwrap_model(model)
             # Non-OPSD batches share the student's tensors with the teacher side.
             same_inputs = teacher_model_inputs['input_ids'] is model_inputs['input_ids']
-            if self._liger_same_input_teacher and same_inputs and not has_text:
+            if self._liger_same_input_teacher and same_inputs and not has_text and self._sp_size == 1:
                 # A separate frozen teacher scoring the student's own inputs: the original fused path.
                 loss = self._forward_redirection(
                     model, unwrapped_student,
@@ -554,53 +613,113 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
         student and teacher are selected first, so the teacher may see a different context (OPSD).
         """
         base_student, student_head = self._base_and_head(unwrapped_student)
-        student_hidden = base_student(**forward_inputs, use_cache=False).last_hidden_state
         student_bias = getattr(student_head, 'bias', None)
+        sp_enabled = self._sp_size > 1
+        metrics = self.custom_metrics['train' if self.model.training else 'eval']
 
-        shifted_labels = torch.roll(model_inputs['labels'], shifts=-1, dims=1)
+        # Supervised positions, keyed by the token they predict. With sequence parallel these are
+        # this rank's shard of the sequence, and the sequence-parallel state describes the student.
+        if sp_enabled:
+            shifted_labels, target_is_text = sp_local_targets(model_inputs, text_mask)
+            student_sp_state = dict(sequence_parallel.extra_kwargs)
+        else:
+            shifted_labels = torch.roll(model_inputs['labels'], shifts=-1, dims=1)
+            target_is_text = None if text_mask is None else torch.roll(text_mask, shifts=-1, dims=1)
         valid = shifted_labels != -100
-        if text_mask is not None:
-            target_is_text = torch.roll(text_mask, shifts=-1, dims=1)
+        if target_is_text is not None:
             text_tokens, distill_tokens = valid & target_is_text, valid & ~target_is_text
         else:
             text_tokens, distill_tokens = None, valid
         num_distill = distill_tokens.sum()
         num_text = text_tokens.sum() if text_tokens is not None else num_distill.new_zeros(())
-        num_total = (num_text + num_distill).clamp(min=1)
-        metrics = self.custom_metrics['train' if self.model.training else 'eval']
+        any_distill = num_distill.clone()
+        if sp_enabled:
+            dist.all_reduce(any_distill, group=sequence_parallel.sp_group)
 
-        loss = student_hidden.new_zeros((), dtype=torch.float32)
-        if num_distill > 0:
+        # Teacher states for the distilled tokens held by this rank.
+        teacher_states = teacher_weight = teacher_bias = None
+        if any_distill > 0:
+            if sp_enabled:
+                teacher_labels, teacher_is_text = sp_local_targets(teacher_model_inputs, teacher_text_mask)
+            else:
+                teacher_labels = torch.roll(teacher_model_inputs['labels'], shifts=-1, dims=1)
+                teacher_is_text = (None if teacher_text_mask is None else torch.roll(
+                    teacher_text_mask, shifts=-1, dims=1))
             teacher_hidden, teacher_weight, teacher_bias = self._teacher_hidden_and_head(model, teacher_fwd_inputs)
-            teacher_tokens = torch.roll(teacher_model_inputs['labels'], shifts=-1, dims=1) != -100
-            if teacher_text_mask is not None:
-                teacher_tokens = teacher_tokens & ~torch.roll(teacher_text_mask, shifts=-1, dims=1)
-            assert teacher_tokens.sum() == num_distill, (
-                f'Label count mismatch: student={num_distill.item()}, teacher={teacher_tokens.sum().item()}. '
-                'Student and teacher must share the same response tokens.')
+            teacher_tokens = teacher_labels != -100
+            if teacher_is_text is not None:
+                teacher_tokens = teacher_tokens & ~teacher_is_text
+            teacher_states = teacher_hidden[teacher_tokens]
+            if sp_enabled:
+                # The teacher sees a different (longer) sequence, so its shard boundaries fall
+                # elsewhere: collect the supervised teacher states of the whole group in sequence
+                # order and keep the stretch that lines up with this rank's student tokens.
+                teacher_states = sp_gather_rows(teacher_states)
+                assert teacher_states.shape[0] == any_distill, (
+                    f'Label count mismatch: student={any_distill.item()}, teacher={teacher_states.shape[0]}. '
+                    'Student and teacher must share the same response tokens.')
+                offset = sp_rank_offset(num_distill)
+                teacher_states = teacher_states[offset:offset + int(num_distill)]
+                # Back to the student's sequence for its forward and backward.
+                sequence_parallel.extra_kwargs.clear()
+                sequence_parallel.extra_kwargs.update(student_sp_state)
+            else:
+                assert teacher_states.shape[0] == num_distill, (
+                    f'Label count mismatch: student={num_distill.item()}, teacher={teacher_states.shape[0]}. '
+                    'Student and teacher must share the same response tokens.')
+
+        student_hidden = base_student(**forward_inputs, use_cache=False).last_hidden_state
+
+        # Token sums of the terms on this rank (the kernels return means over their inputs).
+        # Only the fused kernel's combined output carries a gradient: the soft / hard parts it
+        # returns next to it are for reporting, and backpropagating through them yields zeros.
+        zero = student_hidden.new_zeros((), dtype=torch.float32)
+        distill_sum, kd_sum, sft_sum, text_sum = zero, zero, zero, zero
+        use_sft = self.args.sft_alpha > 0 and data_source != DataSource.STUDENT
+        if num_distill > 0:
             kwargs = dict(
                 student_input=student_hidden[distill_tokens],
                 student_weight=student_head.weight,
-                teacher_input=teacher_hidden[teacher_tokens],
+                teacher_input=teacher_states,
                 teacher_weight=teacher_weight,
                 true_labels=shifted_labels[distill_tokens],
                 student_bias=student_bias,
                 teacher_bias=teacher_bias)
-            if self.args.sft_alpha > 0 and data_source != DataSource.STUDENT:
+            if use_sft:
+                # distill_loss = kd + sft_alpha * sft, weighted inside the kernel
                 distill_loss, kd_loss, sft_loss = self.liger_jsd_sft_loss(**kwargs)
-                metrics['sft_loss'].update(sft_loss.detach())
+                sft_sum = sft_loss.detach() * num_distill
             else:
                 distill_loss = kd_loss = self.liger_jsd_loss(**kwargs)
-            metrics['kd_loss'].update(kd_loss.detach())
-            loss = loss + distill_loss * (num_distill / num_total)
+            kd_sum = kd_loss.detach() * num_distill
+            distill_sum = distill_loss * num_distill
         if num_text > 0:
             text_loss = self.liger_ce_loss(student_head.weight, student_hidden[text_tokens],
                                            shifted_labels[text_tokens], student_bias)
-            metrics['text_loss'].update(text_loss.detach())
-            loss = loss + self.args.text_alpha * text_loss * (num_text / num_total)
-        if not loss.requires_grad:
-            loss = loss + student_hidden.sum() * 0  # nothing to learn from this micro-batch; keep the graph
-        return loss
+            text_sum = text_loss * num_text
+        local_sum = distill_sum + self.args.text_alpha * text_sum
+        if not local_sum.requires_grad:
+            local_sum = local_sum + student_hidden.sum() * 0  # nothing to learn on this rank; keep the graph
+
+        stats = torch.stack([s.detach().float() for s in (local_sum, kd_sum, sft_sum, text_sum, num_distill, num_text)])
+        if sp_enabled:
+            dist.all_reduce(stats, group=sequence_parallel.sp_group)
+        total, kd_total, sft_total, text_total, total_distill, total_text = stats.unbind()
+        num_total = (total_distill + total_text).clamp(min=1)
+        if total_distill > 0:
+            metrics['kd_loss'].update(kd_total / total_distill)
+            if use_sft:
+                metrics['sft_loss'].update(sft_total / total_distill)
+        if total_text > 0:
+            metrics['text_loss'].update(text_total / total_text)
+
+        if not sp_enabled:
+            return local_sum / num_total
+        # Every rank reports the loss of the whole sequence. Its gradient flows through this rank's
+        # tokens only and is scaled by the group size, as `GatherLoss` does for the SFT loss, because
+        # the gradients of the group's ranks are averaged rather than summed.
+        local_loss = local_sum * (self._sp_size / num_total)
+        return local_loss + (total / num_total - local_loss).detach()
 
     def _log_student_completions(self, generated_samples) -> None:
         """Log student completions from generated GKDSample list."""
@@ -719,7 +838,7 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
     @profiling_decorator
     def _prepare_inputs(self, inputs: DataType) -> Dict[str, torch.Tensor]:
         mode = 'train' if self.model.training else 'eval'
-        steps_per_generation = self.args.steps_per_generation
+        steps_per_generation = self.args.steps_per_generation * self._sp_size
         if mode == 'train':
             if self._step % steps_per_generation == 0 or self._buffered_inputs is None:
                 self._buffered_inputs = self._generate_and_score_completions(inputs)
