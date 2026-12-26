@@ -583,6 +583,9 @@ RLHF参数继承于[训练参数](#训练参数)。
 - lmbda: 默认为0.5。该参数在GKD中使用。控制学生数据比例的 lambda 参数（即策略内学生生成输出所占的比例）。若lmbda为0，则不使用学生生成数据。
 - sft_alpha: 默认为0。控制GKD中加入sft_loss的权重。最后的loss为`gkd_loss + sft_alpha * sft_loss`。
 - gkd_logits_topk: 使用 Top-K logits 计算 KL 散度，默认为 None（即使用完整词表计算）。设置该参数可有效降低训练显存峰值；当配置 `teacher_model_server` 时，此参数为必填项。详见[蒸馏文档](./Distillation.md#31-gkd散度作为直接损失)。
+- text_alpha: 默认为1。GKD 中普通文本样本（数据集 `distill` 列为 `false` 的样本）的交叉熵损失权重。这类样本只计算交叉熵，不参与蒸馏，也不会被在线采样。参考[知识蒸馏](./Distillation.md)。
+- teacher_ema_decay: 默认为None。设置后（取值 `[0, 1)`），GKD 的教师为学生权重的指数滑动平均，`teacher = decay * teacher + (1 - decay) * student`，以 float32 保存。不能与 `teacher_model`、`teacher_adapters`、`teacher_model_server` 同时使用。
+- teacher_ema_update_steps: 默认为1。每隔多少个优化步更新一次 EMA 教师。`teacher_ema_decay 0` 时教师按该间隔与学生硬同步。
 - truncation_strategy: 用于处理输入长度超过 max_length 的样本，支持 delete 和 left 两种策略，分别表示删除该样本和从左侧裁剪。默认值为 left。若使用 delete 策略，被删除的超长样本或编码失败的样本将在原数据集中通过重采样进行替换。
 - log_completions: 是否记录训练中的模型生成内容，搭配 `--report_to wandb/swanlab` 使用。默认为False。
   - 提示：若没有设置`--report_to wandb/swanlab`，则会在checkpoint中创建`completions.jsonl`来存储生成内容。

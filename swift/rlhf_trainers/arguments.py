@@ -81,6 +81,9 @@ class PPOConfig(TrainArgumentsMixin, HfPPOConfig):
 @dataclass
 class GKDConfig(RolloutTrainerArgumentsMixin, TrainArgumentsMixin, HfGKDConfig):
     sft_alpha: float = 0
+    text_alpha: float = 1.
+    teacher_ema_decay: Optional[float] = None
+    teacher_ema_update_steps: int = 1
 
     offload_teacher_model: bool = False
     max_completion_length: int = 512

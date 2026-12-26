@@ -149,6 +149,29 @@ def jsd_loss(
 
 
 # ---------------------------------------------------------------------------
+# cross_entropy_sum — chunked hard-label loss on already-selected positions
+# ---------------------------------------------------------------------------
+
+
+def cross_entropy_sum(logits: torch.Tensor, targets: torch.Tensor, chunk_size: int = 512) -> torch.Tensor:
+    """Sum of token cross-entropies, computed in float32 and in position chunks.
+
+    Args:
+        logits: [N, V] logits of the positions to score.
+        targets: [N] target token ids.
+        chunk_size: positions per chunk, bounding the float32 log-softmax temporary.
+
+    Returns:
+        Scalar — unnormalized total (caller normalizes by the token count).
+    """
+    total = logits.new_zeros((), dtype=torch.float32)
+    for start in range(0, logits.size(0), chunk_size):
+        end = min(start + chunk_size, logits.size(0))
+        total = total + F.cross_entropy(logits[start:end].float(), targets[start:end], reduction='sum')
+    return total
+
+
+# ---------------------------------------------------------------------------
 # Internal vocab alignment
 # ---------------------------------------------------------------------------
 

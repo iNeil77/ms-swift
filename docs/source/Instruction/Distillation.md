@@ -243,6 +243,8 @@ loss = D(P_teacher(·|x, y), P_student(·|x, y))
 | `--lmbda` | float | 0.5 | 在线采样概率：0=离线，1=纯在线 |
 | `--sft_alpha` | float | 0 | 混合 SFT loss 比例，最终 `loss = gkd_loss + sft_alpha * sft_loss`（仅对**非学生生成**的数据生效） |
 | `--gkd_logits_topk` | int | None | 仅用教师 top-K logits 计算 KL；使用 `teacher_model_server` 时为必填 |
+| `--text_alpha` | float | 1.0 | 普通文本样本（`distill: false`）的交叉熵权重，见 [3.4](#34-ema-教师与普通文本样本gkd) |
+| `--teacher_ema_decay` | float | None | 以学生权重的 EMA 作为教师，见 [3.4](#34-ema-教师与普通文本样本gkd) |
 
 **Top-K 蒸馏（省显存）**
 
@@ -386,6 +388,64 @@ register_dataset(DatasetMeta(
 - HF：[examples/train/rlhf/opsd/](https://github.com/modelscope/ms-swift/tree/main/examples/train/rlhf/opsd/)
 - Megatron：[examples/megatron/rlhf/gkd/opsd.sh](https://github.com/modelscope/ms-swift/tree/main/examples/megatron/rlhf/gkd/opsd.sh)
 
+
+---
+
+### 3.4 EMA 教师与普通文本样本（GKD）
+
+以下两个 GKD 选项可与 `--lmbda`（从完全离线 `0` 到完全在线 `1`）、`--beta`、`--sft_alpha` 以及 OPSD 的 `teacher_prompt` 任意组合。
+
+**EMA（动量）教师**
+
+设置 `--teacher_ema_decay d` 后，教师不再是学生的实时权重，而是学生权重的指数滑动平均：
+
+$$
+\theta_T \leftarrow d\,\theta_T + (1-d)\,\theta_S
+$$
+
+每隔 `--teacher_ema_update_steps` 个优化步更新一次（默认 1）。教师初始为学生的一份拷贝。
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `--teacher_ema_decay` | None | EMA 衰减系数，取值 `[0, 1)`；不设置则不启用 EMA 教师 |
+| `--teacher_ema_update_steps` | 1 | 更新间隔（优化步数）。`--teacher_ema_decay 0` 时教师每隔该步数与学生硬同步，即每 N 步刷新一次的固定教师 |
+
+- 属于自蒸馏模式，不能与 `--teacher_model`、`--teacher_adapters`、`--teacher_model_server` 同时使用。
+- 即使学生为 bf16/fp16，EMA 拷贝也以 float32 保存（半精度无法表示 `1-d` 量级的更新），其前向在学生精度的 autocast 下进行。需额外预留一份 float32 权重的显存。
+- 支持单卡、DDP 和 FSDP2；暂不支持 DeepSpeed ZeRO-3。日志中的 `ema_teacher_gap` 为教师与学生在某一权重上的相对距离，可用于确认教师在跟随学生。
+- EMA 权重不会写入 checkpoint：使用 `--resume_from_checkpoint` 恢复后，教师从恢复的学生权重重新开始。
+
+**普通文本样本**
+
+`distill` 列为 `false` 的样本按普通文本训练：仅对其自身回复计算交叉熵，权重为 `--text_alpha`（默认 1）。这类样本不参与蒸馏损失，也不会被在线采样，即使 `--lmbda 1` 也保持 teacher-forcing。它们可以与蒸馏样本放在同一数据集、同一 batch 中：
+
+```jsonl
+{"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}], "teacher_prompt": "..."}
+{"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}], "distill": false}
+```
+
+设蒸馏样本的监督 token 数为 $N_d$，普通文本样本为 $N_t$，则一个 batch 的损失为
+
+$$
+\mathcal{L} = \frac{N_d}{N_d+N_t}\Big(\mathcal{L}_{\text{GKD}} + \texttt{sft\_alpha}\cdot\mathcal{L}_{\text{SFT}}\Big) + \frac{N_t}{N_d+N_t}\,\texttt{text\_alpha}\cdot\mathcal{L}_{\text{text}}
+$$
+
+即每个 token 权重相同；batch 中没有普通文本样本时，结果与原有 GKD 损失完全一致。SFT 项仍只作用于离线（数据集）步。三部分分别记录为 `kd_loss`、`sft_loss`、`text_loss`。
+
+没有 `distill` 列的样本行为不变。这两个选项均不支持 Liger GKD loss（`--use_liger_kernel`）：它不支持自蒸馏（EMA 教师属于自蒸馏），也不支持普通文本样本。
+
+**示例：EMA 教师的 OPSD，一半步数在线采样，并混合普通文本**
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 \
+swift rlhf \
+    --rlhf_type gkd \
+    --model Qwen/Qwen3-0.6B \
+    --dataset opsd.jsonl text.jsonl \
+    --teacher_ema_decay 0.999 \
+    --lmbda 0.5 --beta 0 \
+    --sft_alpha 0.5 --text_alpha 1.0
+```
 
 ---
 

@@ -1,24 +1,26 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import copy
 import inspect
 import os
 import random
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import trl
 from accelerate.utils import gather_object, is_peft_model
 from collections import defaultdict, deque
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from packaging import version
-from transformers import PreTrainedModel, Trainer
+from transformers import PreTrainedModel, Trainer, TrainerCallback
 from trl import SFTTrainer as HFSFTTrainer
 from trl.trainer.utils import RepeatSampler
 from typing import Any, Dict, List, Optional, Union
 
-from swift.rl_core.data import GKDBatch, GKDSample
+from swift.rl_core.data import GKDBatch, GKDSample, is_text_row
 from swift.rlhf_trainers.gkd_helpers import (assemble_teacher_output, build_teacher_requests, encode_gkd_samples,
                                              fetch_teacher_parsed_by_routing)
-from swift.rlhf_trainers.gkd_loss import DataSource, TeacherOutput, gkd_loss
+from swift.rlhf_trainers.gkd_loss import DataSource, TeacherOutput, cross_entropy_sum, gkd_loss
 from swift.template import TemplateInputs
 from swift.trainers import SwiftMixin, disable_gradient_checkpointing
 from swift.utils import (JsonlWriter, get_logger, is_swanlab_available, is_wandb_available, remove_response,
@@ -47,6 +49,127 @@ if is_swanlab_available():
     import swanlab
 
 
+class EMATeacherCallback(TrainerCallback):
+    """Moves the EMA teacher towards the student after optimizer steps."""
+
+    def __init__(self, trainer: 'GKDTrainer'):
+        self.trainer = trainer
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if state.global_step > 0:
+            logger.warning('The EMA teacher is not stored in checkpoints: after resuming at step '
+                           f'{state.global_step} it restarts from the resumed student weights.')
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if state.global_step % self.trainer.teacher_ema_update_steps == 0:
+            self.trainer.update_ema_teacher()
+
+
+def build_ema_teacher(student: nn.Module) -> nn.Module:
+    """Frozen copy of the student that will hold the exponential moving average of its weights.
+
+    The copy is kept in float32 whenever the student is not quantized. A half-precision average
+    cannot move: with a decay of 0.999 each update changes a weight by about 1e-3 of the gap
+    between student and teacher, far below the ~4e-3 relative resolution of bfloat16, so the
+    update would round away and the teacher would stay at its initial weights.
+    """
+    teacher = copy.deepcopy(student)
+    teacher.requires_grad_(False)
+    teacher.eval()
+    if not getattr(student, 'is_quantized', False):
+        teacher.float()
+    return teacher
+
+
+def _reshard_fsdp2(model: nn.Module) -> None:
+    """Put every FSDP2 module of ``model`` back into its sharded state (no-op without FSDP2).
+
+    FSDP2 keeps a module's root-level weights unsharded after a forward that is not followed by
+    a backward, which is always the case for a frozen teacher. The EMA update works on shards.
+    """
+    try:
+        from torch.distributed.fsdp import FSDPModule
+    except ImportError:
+        return
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.reshard()
+
+
+def _canonical_param_name(name: str) -> str:
+    """Parameter name without wrapper segments that only one of student/teacher may carry.
+
+    FSDP activation checkpointing wraps the trainable student's layers (``_checkpoint_wrapped_module``)
+    but not the frozen teacher's, and ``torch.compile`` prefixes ``_orig_mod``.
+    """
+    return name.replace('._checkpoint_wrapped_module', '').replace('_orig_mod.', '')
+
+
+def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """This rank's storage of a weight: the local shard under FSDP2 (DTensor), the tensor itself otherwise."""
+    return tensor.to_local() if hasattr(tensor, 'to_local') else tensor
+
+
+@torch.no_grad()
+def ema_update(teacher: nn.Module, student: nn.Module, decay: float) -> Optional[torch.Tensor]:
+    """In place ``teacher = decay * teacher + (1 - decay) * student`` over the trainable weights.
+
+    Frozen student weights never change, so the copy made at start is already their average.
+    Under FSDP2 teacher and student are sharded the same way and each rank averages its own shard.
+
+    Returns:
+        The relative distance ``|teacher - student| / |student|`` on the first trainable weight
+        after the update (a cheap indicator of how far the teacher trails), or None.
+    """
+    student_params = {_canonical_param_name(name): param for name, param in student.named_parameters()}
+    gap = None
+    for name, teacher_param in teacher.named_parameters():
+        student_param = student_params[_canonical_param_name(name)]
+        if not student_param.requires_grad:
+            continue
+        teacher_local = _local_tensor(teacher_param)
+        student_local = _local_tensor(student_param.detach()).to(device=teacher_local.device, dtype=teacher_local.dtype)
+        assert teacher_local.shape == student_local.shape, (name, teacher_local.shape, student_local.shape)
+        teacher_local.lerp_(student_local, 1.0 - decay)
+        if gap is None and student_local.numel() > 0:
+            gap = (teacher_local - student_local).norm() / student_local.norm().clamp(min=1e-12)
+    return gap
+
+
+def row_token_mask(encoded: Dict[str, Any], row_flags: List[bool]) -> torch.Tensor:
+    """Expand per-row flags to a token mask shaped like the collated ``input_ids``.
+
+    Handles the two layouts the template collator produces: one row per sample, and
+    padding-free, where all samples are concatenated into a single row whose position ids
+    restart at every sample.
+    """
+    input_ids = encoded['input_ids']
+    flags = torch.tensor(row_flags, dtype=torch.bool, device=input_ids.device)
+    if input_ids.shape[0] == len(row_flags):
+        return flags[:, None].expand_as(input_ids)
+    position_ids = encoded.get('text_position_ids')
+    if position_ids is None:
+        position_ids = encoded.get('position_ids')
+    if input_ids.shape[0] != 1 or position_ids is None or position_ids.shape != input_ids.shape:
+        raise NotImplementedError('Regular-text rows (`distill: false`) cannot be located in this batch layout: '
+                                  f'input_ids {tuple(input_ids.shape)} for {len(row_flags)} rows.')
+    row_index = (position_ids == 0).cumsum(-1) - 1
+    if int(row_index.max()) + 1 != len(row_flags):
+        raise ValueError(f'Found {int(row_index.max()) + 1} packed rows in position_ids, expected {len(row_flags)}.')
+    return flags[row_index]
+
+
+def trim_token_mask(mask: torch.Tensor, full_labels: torch.Tensor, inputs: Dict[str, Any]) -> torch.Tensor:
+    """Apply to ``mask`` the trimming ``prepare_logits_to_keep`` applied to ``inputs['labels']``."""
+    logits_to_keep = inputs.get('logits_to_keep')
+    if logits_to_keep is None:
+        return mask
+    if torch.is_tensor(logits_to_keep):
+        # Single-row mode: labels were reduced to their supervised positions plus one leading pad.
+        return F.pad(mask[:, (full_labels != -100)[0]], (1, 0), value=False)
+    return mask[:, -logits_to_keep:]
+
+
 class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
 
     sample_cls = GKDSample
@@ -55,8 +178,13 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
         self.vllm_client = kwargs.pop('vllm_client', None)
         self.gkd_logits_topk = kwargs.pop('gkd_logits_topk', None)
         self._pop_teacher_kwargs(kwargs)  # teacher kwargs (shared with GRPO via RolloutTrainerMixin)
-        super().__init__(model, None, *_args, **kwargs)
         args = kwargs['args']
+        self.teacher_ema_decay = getattr(args, 'teacher_ema_decay', None)
+        self.teacher_ema_update_steps = getattr(args, 'teacher_ema_update_steps', 1)
+        self._ema_autocast_dtype = None
+        if self.teacher_ema_decay is not None:
+            self._init_ema_teacher(model)
+        super().__init__(model, None, *_args, **kwargs)
         self.lmbda = args.lmbda
         self.temperature = args.temperature
         self._metrics = {'train': defaultdict(list), 'eval': defaultdict(list)}
@@ -66,6 +194,8 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
         self._prepare_logging()
 
         self._setup_teacher()
+        if self.teacher_ema_decay is not None:
+            self.add_callback(EMATeacherCallback(self))
 
         # Initialize liger loss after resolving the teacher mode
         self._prepare_liger_loss()
@@ -102,16 +232,106 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
             is_training=True,
         )
 
-    def _compute_jsd_loss(self, student_logits, teacher_output: TeacherOutput, labels):
-        """Compute JSD loss. teacher_output.labels is always set (equals student labels when non-OPSD)."""
+    def _init_ema_teacher(self, model) -> None:
+        """Create the EMA teacher from the student before the trainer prepares its models."""
+        if self._teacher_model is not None or self.teacher_model_server is not None \
+                or self._teacher_use_disable_adapter:
+            raise ValueError('teacher_ema_decay cannot be combined with another teacher source.')
+        if not isinstance(model, nn.Module):
+            raise ValueError('teacher_ema_decay requires an instantiated student model.')
+        self._teacher_model = build_ema_teacher(model)
+        student_dtype = next((p.dtype for p in model.parameters() if p.is_floating_point()), torch.float32)
+        teacher_dtype = next((p.dtype for p in self._teacher_model.parameters() if p.is_floating_point()),
+                             torch.float32)
+        if student_dtype in (torch.bfloat16, torch.float16) and teacher_dtype == torch.float32:
+            # Run the float32 teacher at the student's precision, also when AMP is off.
+            self._ema_autocast_dtype = student_dtype
+        logger.info(f'EMA teacher enabled: decay={self.teacher_ema_decay}, '
+                    f'update every {self.teacher_ema_update_steps} step(s), weights in {teacher_dtype}.')
+
+    def update_ema_teacher(self) -> None:
+        """One EMA step of the teacher towards the current student weights."""
+        teacher = self.accelerator.unwrap_model(self.teacher_model)
+        student = self.accelerator.unwrap_model(self.model)
+        if self.is_fsdp_enabled:
+            _reshard_fsdp2(teacher)
+            _reshard_fsdp2(student)
+        gap = ema_update(teacher, student, self.teacher_ema_decay)
+        if gap is not None:
+            self.custom_metrics['train']['ema_teacher_gap'].update(gap)
+
+    def _compute_jsd_sums(self, student_logits, teacher_output: TeacherOutput, labels):
+        """Unnormalized JSD total and the number of positions it covers."""
         shifted_labels = torch.roll(labels, shifts=-1, dims=1)
         teacher_output.labels = torch.roll(teacher_output.labels, shifts=-1, dims=1)
         if self.gkd_logits_topk is not None:
             teacher_output = teacher_output.to_topk(self.gkd_logits_topk)
-        total, num_valid = gkd_loss(student_logits, teacher_output, shifted_labels, self.beta, self.temperature)
+        return gkd_loss(student_logits, teacher_output, shifted_labels, self.beta, self.temperature)
+
+    def _compute_jsd_loss(self, student_logits, teacher_output: TeacherOutput, labels):
+        """Compute JSD loss. teacher_output.labels is always set (equals student labels when non-OPSD)."""
+        total, num_valid = self._compute_jsd_sums(student_logits, teacher_output, labels)
         if num_valid == 0:
             return total * 0
         return total / num_valid
+
+    def _teacher_forward(self, model, teacher_fwd_inputs):
+        """No-grad teacher forward for the local teacher modes (self-distillation, frozen copy, EMA)."""
+        if self._is_self_distillation:
+            adapter_ctx = (
+                self.accelerator.unwrap_model(model).disable_adapter()
+                if self._teacher_use_disable_adapter else nullcontext())
+            with torch.no_grad(), adapter_ctx, \
+                    disable_gradient_checkpointing(model, self.args.gradient_checkpointing_kwargs):
+                return model(**teacher_fwd_inputs)
+        assert self.teacher_model is not None
+        load_context = (self.load_teacher_model_context() if self.args.offload_teacher_model else nullcontext())
+        autocast_ctx = nullcontext()
+        if self._ema_autocast_dtype is not None:
+            autocast_ctx = torch.autocast(device_type=self.accelerator.device.type, dtype=self._ema_autocast_dtype)
+        with torch.no_grad(), load_context, autocast_ctx, disable_gradient_checkpointing(
+                self.teacher_model, self.args.gradient_checkpointing_kwargs):
+            return self.teacher_model(**teacher_fwd_inputs)
+
+    def _mixed_loss(self, outputs_student, teacher_out_fn, labels, teacher_labels, text_mask, teacher_text_mask,
+                    data_source):
+        """Loss for a micro-batch that contains regular-text rows next to (or instead of) distilled rows.
+
+        Distilled rows keep the usual objective, JSD plus ``sft_alpha`` cross-entropy on off-policy
+        data. Regular-text rows contribute ``text_alpha`` cross-entropy only. Both parts are summed
+        over tokens and divided by the total number of supervised tokens, so every token of the
+        micro-batch weighs the same and the result equals the usual loss when no text row is present.
+        """
+        logits = outputs_student.logits
+        shifted_labels = torch.roll(labels, shifts=-1, dims=1)
+        # The mask is rolled like the labels so each position is classified by its target token.
+        target_is_text = torch.roll(text_mask, shifts=-1, dims=1)
+        valid = shifted_labels != -100
+        text_tokens = valid & target_is_text
+        distill_tokens = valid & ~target_is_text
+        num_text, num_distill = text_tokens.sum(), distill_tokens.sum()
+        num_total = (num_text + num_distill).clamp(min=1)
+        metrics = self.custom_metrics['train' if self.model.training else 'eval']
+
+        loss = logits.new_zeros((), dtype=torch.float32)
+        if num_distill > 0:
+            teacher_out = teacher_out_fn()
+            teacher_out.labels = teacher_labels.masked_fill(teacher_text_mask, -100)
+            kd_total, num_kd = self._compute_jsd_sums(logits, teacher_out, labels.masked_fill(text_mask, -100))
+            distill_loss = kd_total / num_kd.clamp(min=1)
+            metrics['kd_loss'].update(distill_loss.detach())
+            if self.args.sft_alpha > 0 and data_source != DataSource.STUDENT:
+                sft_loss = cross_entropy_sum(logits[distill_tokens], shifted_labels[distill_tokens]) / num_distill
+                metrics['sft_loss'].update(sft_loss.detach())
+                distill_loss = distill_loss + self.args.sft_alpha * sft_loss
+            loss = loss + distill_loss * (num_distill / num_total)
+        if num_text > 0:
+            text_loss = cross_entropy_sum(logits[text_tokens], shifted_labels[text_tokens]) / num_text
+            metrics['text_loss'].update(text_loss.detach())
+            loss = loss + self.args.text_alpha * text_loss * (num_text / num_total)
+        if not loss.requires_grad:
+            loss = loss + logits.sum() * 0  # nothing to learn from this micro-batch; keep the graph
+        return loss
 
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
@@ -123,6 +343,14 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
         # logits_to_keep trims each forward to its completion region. student and teacher
         # are masked independently in the loss via their own labels (extract_active), so the
         # two sides can be trimmed independently even when OPSD makes their lengths differ.
+        # Token masks of regular-text rows (None when the micro-batch has none). They are built on
+        # the full sequences, so they must follow whatever trimming the labels get below.
+        text_mask, teacher_text_mask = gkd_batch.text_token_mask, gkd_batch.teacher_text_token_mask
+        has_text = text_mask is not None
+        if has_text and self.use_liger_gkd_loss:
+            raise ValueError('Regular-text rows (`distill: false`) are not supported with Liger GKD loss.')
+        full_labels, full_teacher_labels = model_inputs['labels'], teacher_model_inputs['labels']
+
         use_logits_to_keep = self.get_use_logits_to_keep(self.template.sequence_parallel_size == 1)
         if use_logits_to_keep and not self.use_liger_gkd_loss:
             self.prepare_logits_to_keep(model_inputs)
@@ -137,6 +365,11 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
         # Teacher labels come from the teacher-side encoding (== student encoding when non-OPSD).
         # Must be read AFTER prepare_logits_to_keep which may truncate labels.
         teacher_labels = teacher_model_inputs['labels']
+        if has_text:
+            text_mask = trim_token_mask(text_mask, full_labels, model_inputs)
+            teacher_text_mask = trim_token_mask(teacher_text_mask, full_teacher_labels, teacher_model_inputs)
+            assert text_mask.shape == model_inputs['labels'].shape, (text_mask.shape, model_inputs['labels'].shape)
+            assert teacher_text_mask.shape == teacher_labels.shape, (teacher_text_mask.shape, teacher_labels.shape)
 
         # model_inputs is clean from template.encode; exclude 'labels' for model forward.
         forward_inputs = {k: v for k, v in model_inputs.items() if k != 'labels'}
@@ -152,44 +385,39 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
             outputs_student = None
         # Non-liger path: student forward + teacher output construction + JSD loss
         else:
-            if self.args.sft_alpha > 0:
+            # With regular-text rows the cross-entropy terms are computed per row group from the
+            # logits below; otherwise the model computes the SFT loss itself, as before.
+            if self.args.sft_alpha > 0 and not has_text:
                 forward_inputs['labels'] = model_inputs['labels']
             outputs_student = model(**forward_inputs)
 
             # Construct teacher_out — the only part that differs across modes
-            if self.use_teacher_api:
-                teacher_topk_logprobs = gkd_batch.teacher_topk_logprobs
-                teacher_topk_indices = gkd_batch.teacher_topk_indices
-                assert teacher_topk_logprobs is not None and teacher_topk_indices is not None, (
-                    'teacher_topk_logprobs/teacher_topk_indices missing on gkd_batch; '
-                    'ensure _prepare_inputs (or prediction_step) populated them.')
-                teacher_out = TeacherOutput(
-                    topk_logprobs=teacher_topk_logprobs,
-                    topk_indices=teacher_topk_indices,
-                    labels=teacher_labels,
-                )
+            def build_teacher_out() -> TeacherOutput:
+                if self.use_teacher_api:
+                    teacher_topk_logprobs = gkd_batch.teacher_topk_logprobs
+                    teacher_topk_indices = gkd_batch.teacher_topk_indices
+                    assert teacher_topk_logprobs is not None and teacher_topk_indices is not None, (
+                        'teacher_topk_logprobs/teacher_topk_indices missing on gkd_batch; '
+                        'ensure _prepare_inputs (or prediction_step) populated them.')
+                    return TeacherOutput(
+                        topk_logprobs=teacher_topk_logprobs,
+                        topk_indices=teacher_topk_indices,
+                        labels=teacher_labels,
+                    )
+                outputs_teacher = self._teacher_forward(model, teacher_fwd_inputs)
+                return TeacherOutput(full_logits=outputs_teacher.logits, labels=teacher_labels)
+
+            if has_text:
+                # The teacher forward is skipped when every row of the micro-batch is regular text.
+                loss = self._mixed_loss(outputs_student, build_teacher_out, model_inputs['labels'], teacher_labels,
+                                        text_mask, teacher_text_mask, data_source)
             else:
-                t_fwd = teacher_fwd_inputs
-                if self._is_self_distillation:
-                    adapter_ctx = (
-                        self.accelerator.unwrap_model(model).disable_adapter()
-                        if self._teacher_use_disable_adapter else nullcontext())
-                    with torch.no_grad(), adapter_ctx, \
-                            disable_gradient_checkpointing(model, self.args.gradient_checkpointing_kwargs):
-                        outputs_teacher = model(**t_fwd)
-                else:
-                    assert self.teacher_model is not None
-                    load_context = (
-                        self.load_teacher_model_context() if self.args.offload_teacher_model else nullcontext())
-                    with torch.no_grad(), load_context, disable_gradient_checkpointing(
-                            self.teacher_model, self.args.gradient_checkpointing_kwargs):
-                        outputs_teacher = self.teacher_model(**t_fwd)
-                teacher_out = TeacherOutput(full_logits=outputs_teacher.logits, labels=teacher_labels)
-
-            loss = self._compute_jsd_loss(outputs_student.logits, teacher_out, model_inputs['labels'])
-
-            if self.args.sft_alpha > 0 and data_source != DataSource.STUDENT:
-                loss = loss + self.args.sft_alpha * outputs_student.loss
+                loss = self._compute_jsd_loss(outputs_student.logits, build_teacher_out(), model_inputs['labels'])
+                metrics = self.custom_metrics['train' if self.model.training else 'eval']
+                metrics['kd_loss'].update(loss.detach())
+                if self.args.sft_alpha > 0 and data_source != DataSource.STUDENT:
+                    metrics['sft_loss'].update(outputs_student.loss.detach())
+                    loss = loss + self.args.sft_alpha * outputs_student.loss
 
         # Return loss
         if return_outputs:
@@ -303,14 +531,24 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
         else:
             self._data_source = DataSource.DATASET
 
+        on_policy = self._data_source == DataSource.STUDENT
         if self.template.truncation_strategy == 'raise':
-            inputs = self.resample_encode_failed_inputs(inputs, strip_response=self._data_source != DataSource.DATASET)
+            # Regular-text rows are always trained on their own response, so it is kept for them
+            # even on on-policy steps. Evaluated per row because resampling may swap rows.
+            strip_response = (lambda row: not is_text_row(row.get('distill'))) if on_policy else False
+            inputs = self.resample_encode_failed_inputs(inputs, strip_response=strip_response)
         samples = self.to_samples(inputs)
 
-        if self._data_source == DataSource.STUDENT:
-            # Generation at full-batch level (uses _generate_completions from mixin)
-            samples = self._generate_completions(samples)
-            self._log_student_completions(samples)
+        if on_policy:
+            # Only distilled rows are rolled out; regular-text rows stay teacher-forced.
+            rollout_idx = [i for i, sample in enumerate(samples) if not sample.is_text_row]
+            if rollout_idx:
+                # Generation at full-batch level (uses _generate_completions from mixin)
+                generated = self._generate_completions([samples[i] for i in rollout_idx])
+                assert len(generated) == len(rollout_idx), (len(generated), len(rollout_idx))
+                for i, sample in zip(rollout_idx, generated):
+                    samples[i] = sample
+                self._log_student_completions(generated)
         return samples
 
     def _score_completions(self, samples: List[GKDSample]) -> List[GKDSample]:
@@ -331,9 +569,14 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
             # for the teacher, but as a separate dict so each side can run prepare_logits_to_keep
             # independently without aliasing.
             teacher_model_inputs = teacher_encoded or dict(encoded_inputs)
+            gkd_batch = GKDBatch(data_source=self._data_source)
+            text_rows = [sample.is_text_row for sample in chunk_samples]
+            if any(text_rows):
+                gkd_batch.text_token_mask = row_token_mask(encoded_inputs, text_rows)
+                gkd_batch.teacher_text_token_mask = row_token_mask(teacher_model_inputs, text_rows)
             result: Dict[str, Any] = {
                 'model_inputs': encoded_inputs,
-                'gkd_batch': GKDBatch(data_source=self._data_source),
+                'gkd_batch': gkd_batch,
                 'teacher_model_inputs': teacher_model_inputs,
             }
             if self.use_teacher_api:

@@ -240,6 +240,8 @@ loss = D(P_teacher(·|x, y), P_student(·|x, y))
 | `--lmbda` | float | 0.5 | Online sampling probability: 0=offline, 1=pure online |
 | `--sft_alpha` | float | 0 | SFT loss mixing ratio; final `loss = gkd_loss + sft_alpha * sft_loss` (only for **non-student-generated** data) |
 | `--gkd_logits_topk` | int | None | Compute KL using teacher top-K logits only; required when using `teacher_model_server` |
+| `--text_alpha` | float | 1.0 | Cross-entropy weight of regular-text rows (`distill: false`); see [3.4](#34-ema-teacher-and-regular-text-rows-gkd) |
+| `--teacher_ema_decay` | float | None | Use an EMA of the student as the teacher; see [3.4](#34-ema-teacher-and-regular-text-rows-gkd) |
 
 ### Top-K KL Computation
 
@@ -379,6 +381,64 @@ register_dataset(DatasetMeta(
 
 - HF: [examples/train/rlhf/opsd/](https://github.com/modelscope/ms-swift/tree/main/examples/train/rlhf/opsd/)
 - Megatron: [examples/megatron/rlhf/gkd/opsd.sh](https://github.com/modelscope/ms-swift/tree/main/examples/megatron/rlhf/gkd/opsd.sh)
+
+---
+
+### 3.4 EMA Teacher and Regular-Text Rows (GKD)
+
+Two GKD options that combine freely with `--lmbda` (anywhere from fully off-policy `0` to fully on-policy `1`), `--beta`, `--sft_alpha` and OPSD's `teacher_prompt`.
+
+**EMA (momentum) teacher**
+
+`--teacher_ema_decay d` makes the teacher an exponential moving average of the student instead of the student's live weights:
+
+$$
+\theta_T \leftarrow d\,\theta_T + (1-d)\,\theta_S
+$$
+
+applied after every `--teacher_ema_update_steps` optimizer steps (default 1). The teacher starts as a copy of the student.
+
+| Parameter | Default | Description |
+|------|--------|------|
+| `--teacher_ema_decay` | None | EMA decay in `[0, 1)`; unset disables the EMA teacher |
+| `--teacher_ema_update_steps` | 1 | Update interval in optimizer steps. With `--teacher_ema_decay 0` the teacher is hard-synced to the student at this interval, i.e. a frozen teacher that is refreshed every N steps |
+
+- It is a self-distillation mode, so it cannot be combined with `--teacher_model`, `--teacher_adapters` or `--teacher_model_server`.
+- The EMA copy is held in float32 even when the student is bf16/fp16 (a half-precision average cannot register updates of size `1-d`), and its forward runs under autocast at the student's precision. Budget memory for one extra float32 copy of the weights.
+- Supported with single-GPU, DDP and FSDP2 training; DeepSpeed ZeRO-3 is not supported. The logged `ema_teacher_gap` is the relative distance between teacher and student on one weight tensor, a quick check that the teacher is tracking.
+- The EMA weights are not saved in checkpoints: after `--resume_from_checkpoint` the teacher restarts from the resumed student weights.
+
+**Regular-text rows**
+
+A row whose `distill` column is `false` is trained as ordinary text: cross-entropy on its own response, weighted by `--text_alpha` (default 1). Such rows never enter the distillation loss and are never sampled on-policy, so they stay teacher-forced even with `--lmbda 1`. They can sit in the same dataset, and the same batch, as distilled rows:
+
+```jsonl
+{"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}], "teacher_prompt": "..."}
+{"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}], "distill": false}
+```
+
+With $N_d$ supervised tokens in distilled rows and $N_t$ in regular-text rows, the loss of a batch is
+
+$$
+\mathcal{L} = \frac{N_d}{N_d+N_t}\Big(\mathcal{L}_{\text{GKD}} + \texttt{sft\_alpha}\cdot\mathcal{L}_{\text{SFT}}\Big) + \frac{N_t}{N_d+N_t}\,\texttt{text\_alpha}\cdot\mathcal{L}_{\text{text}}
+$$
+
+so every token weighs the same, and a batch without regular-text rows gives exactly the usual GKD loss. As before, the SFT term applies only to off-policy (dataset) steps. The three parts are logged as `kd_loss`, `sft_loss` and `text_loss`.
+
+Rows without a `distill` column behave as before. Neither option works with the Liger GKD loss (`--use_liger_kernel`): it rejects self-distillation, which the EMA teacher is, and it does not support regular-text rows.
+
+**Example: OPSD with an EMA teacher, half the steps on-policy, mixed with plain text**
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 \
+swift rlhf \
+    --rlhf_type gkd \
+    --model Qwen/Qwen3-0.6B \
+    --dataset opsd.jsonl text.jsonl \
+    --teacher_ema_decay 0.999 \
+    --lmbda 0.5 --beta 0 \
+    --sft_alpha 0.5 --text_alpha 1.0
+```
 
 ---
 

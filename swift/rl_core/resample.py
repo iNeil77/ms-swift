@@ -9,7 +9,7 @@ near-identical copy of this loop; they only differed in the iterator they pull
 from and whether the assistant response is stripped before encoding (prompt-only
 algorithms like GRPO strip; GKD off-policy distillation keeps it).
 """
-from typing import Iterator, List
+from typing import Callable, Iterator, List, Union
 
 from swift.template.base import Template
 from swift.utils import get_logger, remove_response
@@ -22,7 +22,7 @@ def resample_encode_failed_inputs(
     data_iterator: Iterator,
     inputs: List[dict],
     max_resample_rounds: int = 10,
-    strip_response: bool = True,
+    strip_response: Union[bool, Callable[[dict], bool]] = True,
 ) -> List[dict]:
     """Replace samples whose encode fails with fresh ones from ``data_iterator``.
 
@@ -36,7 +36,9 @@ def resample_encode_failed_inputs(
         data_iterator: Backup iterator yielding batches (lists) of fresh samples.
         inputs: The current batch; its length is the required valid count.
         max_resample_rounds: Resample budget; total attempts == required * (rounds + 1).
-        strip_response: Remove the assistant response (in place) before encoding.
+        strip_response: Remove the assistant response (in place) before encoding. A callable is
+            evaluated per row, so replacement rows drawn from ``data_iterator`` are judged by their
+            own kind (GKD keeps the response of regular-text rows even on on-policy steps).
 
     Returns:
         A list of valid samples with the same length as ``inputs``.
@@ -58,7 +60,7 @@ def resample_encode_failed_inputs(
         item = pending.pop(0)
         attempts += 1
         try:
-            if strip_response:
+            if strip_response(item) if callable(strip_response) else strip_response:
                 remove_response(item['messages'])
             template.encode(item)
             valid.append(item)

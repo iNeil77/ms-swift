@@ -34,6 +34,8 @@ class RowPreprocessor:
                                 'margin',
                                 'teacher_prompt',
                                 'teacher_images',
+                                # GKD: `false` marks a regular-text row (cross-entropy only)
+                                'distill',
                                 'chat_template_kwargs',
                                 # Qwen3-TTS
                                 'ref_audios',

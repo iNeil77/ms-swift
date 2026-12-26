@@ -71,7 +71,10 @@ def encode_gkd_samples(
         encoded.pop('_extra_kwargs', None)
         student_encoded_list.append(encoded)
 
-        if has_opsd:
+        # Only rows that carry a teacher view get a separate teacher encoding. A batch may mix
+        # them with rows that have none (plain rows, regular-text rows); those reuse the
+        # student encoding, exactly as a batch without any OPSD row does.
+        if has_opsd and s.teacher_messages is not None:
             teacher_encoded = encode_teacher_view(s, template)
             teacher_encoded_list.append(teacher_encoded)
         else:

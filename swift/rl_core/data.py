@@ -23,6 +23,15 @@ logger = get_logger()
 _MULTIMODAL_KEYS = ('images', 'videos', 'audios')
 
 
+def is_text_row(distill: Any) -> bool:
+    """Whether a dataset ``distill`` value marks a regular-text (cross-entropy only) row."""
+    if distill is None:
+        return False
+    if isinstance(distill, str):
+        return distill.strip().lower() in {'false', '0', 'no'}
+    return not bool(distill)
+
+
 @dataclass
 class OnPolicySample:
     """A single on-policy rollout trajectory (pre-collation, per-sample).
@@ -346,16 +355,29 @@ class GRPOBatch:
 class GKDSample(OnPolicySample):
     # Dataset responses use the template's EOS policy; rollout outputs set this to False.
     add_eos: Optional[bool] = None
+    # Dataset ``distill`` column. ``False`` marks a regular-text row: it is trained with plain
+    # cross-entropy on its own response, takes no part in the distillation loss and is never
+    # rolled out on-policy. Unset (``None``) or ``True`` keeps the usual GKD behaviour.
+    distill: Optional[bool] = None
+
+    @property
+    def is_text_row(self) -> bool:
+        return is_text_row(self.distill)
 
 
 @dataclass
 class GKDBatch:
     """Batch-level GKD signals (post-collation), symmetric to :class:`GRPOBatch`.
 
-    - ``data_source``: STUDENT / TEACHER / DATASET for this micro-batch.
+    - ``data_source``: STUDENT / TEACHER / DATASET for the distilled rows of this micro-batch.
     - ``teacher_topk_logprobs`` / ``teacher_topk_indices``: assembled teacher
       top-k (teacher-API mode), batch tensors aligned to student tokens.
+    - ``text_token_mask`` / ``teacher_text_token_mask``: ``True`` on the tokens of regular-text
+      rows (``distill: false``) in the student / teacher encoding; same shape as the collated
+      ``input_ids`` of that side. ``None`` when the micro-batch has no such row.
     """
     data_source: 'DataSource'
     teacher_topk_logprobs: Optional[torch.Tensor] = None
     teacher_topk_indices: Optional[torch.Tensor] = None
+    text_token_mask: Optional[torch.Tensor] = None
+    teacher_text_token_mask: Optional[torch.Tensor] = None

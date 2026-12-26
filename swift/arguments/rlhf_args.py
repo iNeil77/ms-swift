@@ -222,6 +222,13 @@ class RLHFArguments(TeacherModelArguments, GRPOArguments, PPOArguments, RewardMo
             gkd_loss + sft_alpha * sft_loss`. Defaults to 0.
         lmbda (float): The lambda parameter for GKD, balancing policy and value losses. Defaults to 0.5.
         seq_kd (bool): Deprecated. Sequential KD (teacher-generated responses) is not implemented.
+        text_alpha (float): GKD weight of the cross-entropy loss on regular-text rows, i.e. rows whose `distill`
+            column is false. Such rows are never distilled and never sampled on-policy. Defaults to 1.
+        teacher_ema_decay (Optional[float]): If set, the GKD teacher is an exponential moving average of the
+            student (`teacher = decay * teacher + (1 - decay) * student`), kept in float32. Not combinable with
+            `teacher_model` / `teacher_model_server`. Defaults to None (disabled).
+        teacher_ema_update_steps (int): Update the EMA teacher every this many optimizer steps. With
+            `teacher_ema_decay 0` this hard-syncs the teacher to the student at that interval. Defaults to 1.
         gkd_logits_topk (Optional[int]): The number of top-k logits to use for KL divergence computation in GKD.
             If None, uses full vocabulary for KL computation (more accurate but memory-intensive).
             If set to a positive integer, only top-k teacher logits are used (more efficient).
@@ -263,6 +270,9 @@ class RLHFArguments(TeacherModelArguments, GRPOArguments, PPOArguments, RewardMo
     lmbda: float = 0.5
     seq_kd: bool = False  # Deprecated
     gkd_logits_topk: Optional[int] = None
+    text_alpha: float = 1.
+    teacher_ema_decay: Optional[float] = None
+    teacher_ema_update_steps: int = 1
     # compat
     max_new_tokens: Optional[int] = None  # use max_completion_length instead
 
@@ -771,3 +781,21 @@ class RLHFArguments(TeacherModelArguments, GRPOArguments, PPOArguments, RewardMo
 
         if self.gkd_logits_topk is not None and self.use_liger_kernel:
             raise ValueError('gkd_logits_topk is not supported when using liger kernel')
+
+        if self.text_alpha < 0:
+            raise ValueError(f'text_alpha must be non-negative, got {self.text_alpha}')
+
+        # EMA teacher: a momentum copy of the student, so it excludes every other teacher source.
+        if self.teacher_ema_decay is not None:
+            if not 0 <= self.teacher_ema_decay < 1:
+                raise ValueError(f'teacher_ema_decay must be in [0, 1), got {self.teacher_ema_decay}')
+            if self.teacher_ema_update_steps < 1:
+                raise ValueError(
+                    f'teacher_ema_update_steps must be a positive integer, got {self.teacher_ema_update_steps}')
+            if self.teacher_model is not None or self.teacher_model_server is not None or self.teacher_adapters:
+                raise ValueError('teacher_ema_decay builds the teacher as an EMA of the student; it cannot be '
+                                 'combined with teacher_model, teacher_adapters or teacher_model_server.')
+            deepspeed = getattr(self, 'deepspeed', None)
+            if (isinstance(deepspeed, dict) and deepspeed.get('zero_optimization', {}).get('stage') == 3
+                    or isinstance(deepspeed, str) and 'zero3' in deepspeed):
+                raise NotImplementedError('The EMA teacher does not support DeepSpeed ZeRO-3 yet.')
