@@ -451,7 +451,7 @@ $$
 
 **Packing 与缓存数据集**
 
-`--packing true`（配合 `--per_device_train_batch_size 1`）会把样本组合成不超过 `--packing_length`（默认 `--max_length`）个 token 的 pack，每步一个 pack。蒸馏样本有两个长度：学生视角和教师视角，pack 的学生序列与教师序列都不会超过预算；普通文本样本不占用教师序列，用来填充学生序列的剩余空间。当 `--lmbda > 0` 时，每条蒸馏样本预留 `--max_completion_length` 个 token，保证采样得到的回复也能放下。无法编码或单条即超出预算的样本会被丢弃，与 `--truncation_strategy delete` 一致。样本长度在启动时用 `--packing_num_proc` 个进程统计一次。验证集不做 packing。
+`--packing true`（配合 `--per_device_train_batch_size 1`）会把样本组合成不超过 `--packing_length`（默认 `--max_length`）个 token 的 pack，每步一个 pack。蒸馏样本有两个长度：学生视角和教师视角，pack 的学生序列与教师序列都不会超过预算；普通文本样本不占用教师序列，用来填充学生序列的剩余空间。某一步是否在线采样是在训练过程中决定的，因此 `--lmbda > 0` 时每个 pack 必须两种情况都能放下：蒸馏样本按“提示 + max(数据集回复长度, `--max_completion_length`)”计长。无法编码或单条即超出预算的样本会被丢弃，与 `--truncation_strategy delete` 一致。样本长度在启动时用 `--packing_num_proc` 个进程统计一次。验证集不做 packing。
 
 `--cached_dataset`（由 `swift export --to_cached_dataset` 生成）可以与 `--dataset` 一起使用。缓存保存的是预处理后的 messages 及其 token 长度，而不是 token id，因此同样适用于在线采样步：回复并没有被提前固定，生成仍然从缓存的 messages 出发。其作用是跳过预处理，并且对普通文本样本直接使用缓存的长度做 packing 而无需分词。既没有 `teacher_prompt` 也没有 `distill` 列的缓存样本按普通文本样本处理（仅交叉熵）；如需缓存蒸馏样本，导出时保留 `teacher_prompt` 即可。
 

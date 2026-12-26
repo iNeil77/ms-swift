@@ -28,10 +28,13 @@ def is_pre_encoded(row: Dict[str, Any]) -> bool:
 def row_lengths(row: Dict[str, Any], template, generation_reserve: int = 0) -> Tuple[int, int]:
     """Token lengths of a row in the student sequence and in the teacher sequence.
 
-    The teacher length is 0 for rows the teacher never scores (regular-text rows). For distilled
-    rows ``generation_reserve`` is added to both, leaving room for a sampled response that is
-    longer than the dataset response on on-policy steps. Returns ``(-1, -1)`` if the row cannot
-    be encoded (for example when it exceeds ``max_length``).
+    The teacher length is 0 for rows the teacher never scores (regular-text rows).
+
+    Which steps are on-policy is decided during training, per optimizer step, so a pack must fit
+    either way. With ``generation_reserve`` (the maximum number of sampled tokens) a distilled row
+    therefore counts as its prompt plus the longer of its dataset response and the reserve, in
+    both sequences. Returns ``(-1, -1)`` if the row cannot be encoded (for example when it exceeds
+    ``max_length``).
     """
     if is_pre_encoded(row):
         length = row.get('length')
@@ -45,7 +48,11 @@ def row_lengths(row: Dict[str, Any], template, generation_reserve: int = 0) -> T
         if sample.is_text_row:
             return student, 0
         teacher = len(encode_teacher_view(sample, template)['input_ids']) if sample.build_teacher_view() else student
-        return student + generation_reserve, teacher + generation_reserve
+        extra = 0
+        if generation_reserve > 0:
+            prompt = len(encode_sample(sample, template, encode_prompt_only=True)['input_ids'])
+            extra = max(0, generation_reserve - (student - prompt))
+        return student + extra, teacher + extra
     except Exception:
         return -1, -1
 
