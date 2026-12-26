@@ -425,7 +425,13 @@ $$
 
 so every token weighs the same, and a batch without regular-text rows gives exactly the usual GKD loss. As before, the SFT term applies only to off-policy (dataset) steps. The three parts are logged as `kd_loss`, `sft_loss` and `text_loss`.
 
-Rows without a `distill` column behave as before. Neither option works with the Liger GKD loss (`--use_liger_kernel`): it rejects self-distillation, which the EMA teacher is, and it does not support regular-text rows.
+Rows without a `distill` column behave as before. A local teacher (student weights, frozen copy, EMA) is run on the distilled rows only, so regular-text rows add no teacher cost.
+
+**Fused Liger loss for long sequences**
+
+With `--use_liger_kernel true` the KD, SFT and text terms are computed from the final hidden states with Liger's chunked fused kernels, so full-vocabulary logits are never materialised. The supervised positions of student and teacher are selected first, which is why it also covers OPSD, where the teacher sees a different context. It works with every local teacher (student weights, frozen copy, LoRA base, EMA), with `--sft_alpha` and with regular-text rows. It is not available with `--gkd_logits_topk` or `--teacher_model_server`.
+
+The loss values and gradients are the same as without the flag (agreement to about 1e-6 in float32). The memory needed by the loss no longer grows with the number of supervised tokens: on batches of 4 rows of about 5K tokens (Qwen3-0.6B, vocabulary 152K, half of the rows distilled) peak memory went from 135 GiB to 34 GiB and the step time dropped by about 18%. Note that the flag also switches the model's RMSNorm / MLP / RoPE to Liger kernels, which shifts bf16 results slightly.
 
 **Example: OPSD with an EMA teacher, half the steps on-policy, mixed with plain text**
 

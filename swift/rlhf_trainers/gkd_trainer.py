@@ -30,6 +30,7 @@ from .utils import _ForwardRedirection, get_gather_if_zero3_context, identity_da
 
 try:
     from liger_kernel.chunked_loss import LigerFusedLinearJSDLoss
+    from liger_kernel.transformers.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
     _liger_kernel_available = True
 except ImportError:
     _liger_kernel_available = False
@@ -316,7 +317,8 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
         loss = logits.new_zeros((), dtype=torch.float32)
         if num_distill > 0:
             teacher_out = teacher_out_fn()
-            teacher_out.labels = teacher_labels.masked_fill(teacher_text_mask, -100)
+            if teacher_text_mask is not None:
+                teacher_out.labels = teacher_labels.masked_fill(teacher_text_mask, -100)
             kd_total, num_kd = self._compute_jsd_sums(logits, teacher_out, labels.masked_fill(text_mask, -100))
             distill_loss = kd_total / num_kd.clamp(min=1)
             metrics['kd_loss'].update(distill_loss.detach())
@@ -347,8 +349,6 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
         # the full sequences, so they must follow whatever trimming the labels get below.
         text_mask, teacher_text_mask = gkd_batch.text_token_mask, gkd_batch.teacher_text_token_mask
         has_text = text_mask is not None
-        if has_text and self.use_liger_gkd_loss:
-            raise ValueError('Regular-text rows (`distill: false`) are not supported with Liger GKD loss.')
         full_labels, full_teacher_labels = model_inputs['labels'], teacher_model_inputs['labels']
 
         use_logits_to_keep = self.get_use_logits_to_keep(self.template.sequence_parallel_size == 1)
@@ -367,9 +367,10 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
         teacher_labels = teacher_model_inputs['labels']
         if has_text:
             text_mask = trim_token_mask(text_mask, full_labels, model_inputs)
-            teacher_text_mask = trim_token_mask(teacher_text_mask, full_teacher_labels, teacher_model_inputs)
             assert text_mask.shape == model_inputs['labels'].shape, (text_mask.shape, model_inputs['labels'].shape)
-            assert teacher_text_mask.shape == teacher_labels.shape, (teacher_text_mask.shape, teacher_labels.shape)
+            if teacher_text_mask is not None:  # None when the teacher batch holds the distilled rows only
+                teacher_text_mask = trim_token_mask(teacher_text_mask, full_teacher_labels, teacher_model_inputs)
+                assert teacher_text_mask.shape == teacher_labels.shape, (teacher_text_mask.shape, teacher_labels.shape)
 
         # model_inputs is clean from template.encode; exclude 'labels' for model forward.
         forward_inputs = {k: v for k, v in model_inputs.items() if k != 'labels'}
@@ -378,10 +379,19 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
 
         if self.use_liger_gkd_loss:
             unwrapped_student = self.accelerator.unwrap_model(model)
-            loss = self._forward_redirection(
-                model, unwrapped_student,
-                lambda *_, **__: self._compute_liger_loss(unwrapped_student, model_inputs, forward_inputs),
-                **forward_inputs)
+            # Non-OPSD batches share the student's tensors with the teacher side.
+            same_inputs = teacher_model_inputs['input_ids'] is model_inputs['input_ids']
+            if self._liger_same_input_teacher and same_inputs and not has_text:
+                # A separate frozen teacher scoring the student's own inputs: the original fused path.
+                loss = self._forward_redirection(
+                    model, unwrapped_student,
+                    lambda *_, **__: self._compute_liger_loss(unwrapped_student, model_inputs, forward_inputs),
+                    **forward_inputs)
+            else:
+                loss = self._forward_redirection(
+                    model, unwrapped_student, lambda *_, **__: self._compute_fused_loss(
+                        model, unwrapped_student, model_inputs, forward_inputs, teacher_model_inputs,
+                        teacher_fwd_inputs, text_mask, teacher_text_mask, data_source), **forward_inputs)
             outputs_student = None
         # Non-liger path: student forward + teacher output construction + JSD loss
         else:
@@ -484,6 +494,114 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
             del student_hidden, teacher_hidden, true_labels
         return loss
 
+    @staticmethod
+    def _base_and_head(unwrapped_model):
+        """The backbone (everything below the LM head) and the output embedding of a model."""
+        inner = unwrapped_model.base_model.model if is_peft_model(unwrapped_model) else unwrapped_model
+        base = getattr(inner, getattr(inner, 'base_model_prefix', 'model'), inner)
+        return base, inner.get_output_embeddings()
+
+    def _teacher_hidden_and_head(self, model, teacher_fwd_inputs):
+        """No-grad teacher final hidden states plus its LM head weight and bias, for the fused loss."""
+        if self._is_self_distillation:
+            unwrapped = self.accelerator.unwrap_model(model)
+            base, head = self._base_and_head(unwrapped)
+            adapter_ctx = unwrapped.disable_adapter() if self._teacher_use_disable_adapter else nullcontext()
+            with torch.no_grad(), adapter_ctx, \
+                    disable_gradient_checkpointing(model, self.args.gradient_checkpointing_kwargs):
+                hidden = base(**teacher_fwd_inputs, use_cache=False).last_hidden_state
+            bias = getattr(head, 'bias', None)
+            return hidden, head.weight.detach(), None if bias is None else bias.detach()
+
+        assert self.teacher_model is not None
+        unwrapped_teacher = self.accelerator.unwrap_model(self.teacher_model)
+        base, head = self._base_and_head(unwrapped_teacher)
+
+        def hidden_and_head(*_, **__):
+            # Read the head inside the forward: under FSDP2 its weight is only guaranteed unsharded here.
+            hidden = base(**teacher_fwd_inputs, use_cache=False).last_hidden_state
+            if self.is_fsdp_enabled:
+                # FSDP2 groups the embedding and the LM head and marks that group's forward as
+                # finished from a hook on the head module. The fused loss reads the head weight
+                # instead of calling the module, so call it on one position: otherwise the group
+                # stays "in forward" and can no longer be resharded for the EMA update.
+                head(hidden[:, :1])
+            weight, bias = head.weight.detach(), getattr(head, 'bias', None)
+            if self.args.offload_teacher_model:
+                weight = weight.clone()
+            return hidden, weight, None if bias is None else bias.detach().clone()
+
+        load_context = (self.load_teacher_model_context() if self.args.offload_teacher_model else nullcontext())
+        autocast_ctx = nullcontext()
+        if self._ema_autocast_dtype is not None:
+            autocast_ctx = torch.autocast(device_type=self.accelerator.device.type, dtype=self._ema_autocast_dtype)
+        with torch.no_grad(), load_context, autocast_ctx, disable_gradient_checkpointing(
+                self.teacher_model, self.args.gradient_checkpointing_kwargs):
+            hidden, weight, bias = self._forward_redirection(self.teacher_model, unwrapped_teacher, hidden_and_head,
+                                                             **teacher_fwd_inputs)
+        if weight.dtype != hidden.dtype:  # float32 EMA teacher scored at the student's precision
+            weight = weight.to(hidden.dtype)
+            bias = None if bias is None else bias.to(hidden.dtype)
+        return hidden, weight, bias
+
+    def _compute_fused_loss(self, model, unwrapped_student, model_inputs, forward_inputs, teacher_model_inputs,
+                            teacher_fwd_inputs, text_mask, teacher_text_mask, data_source):
+        """GKD loss from hidden states with Liger's chunked kernels; logits are never materialised.
+
+        Same objective as the non-Liger path (see ``_mixed_loss``): JSD on distilled rows, plus
+        ``sft_alpha`` cross-entropy on off-policy data, plus ``text_alpha`` cross-entropy on
+        regular-text rows, normalised over all supervised tokens. The supervised positions of
+        student and teacher are selected first, so the teacher may see a different context (OPSD).
+        """
+        base_student, student_head = self._base_and_head(unwrapped_student)
+        student_hidden = base_student(**forward_inputs, use_cache=False).last_hidden_state
+        student_bias = getattr(student_head, 'bias', None)
+
+        shifted_labels = torch.roll(model_inputs['labels'], shifts=-1, dims=1)
+        valid = shifted_labels != -100
+        if text_mask is not None:
+            target_is_text = torch.roll(text_mask, shifts=-1, dims=1)
+            text_tokens, distill_tokens = valid & target_is_text, valid & ~target_is_text
+        else:
+            text_tokens, distill_tokens = None, valid
+        num_distill = distill_tokens.sum()
+        num_text = text_tokens.sum() if text_tokens is not None else num_distill.new_zeros(())
+        num_total = (num_text + num_distill).clamp(min=1)
+        metrics = self.custom_metrics['train' if self.model.training else 'eval']
+
+        loss = student_hidden.new_zeros((), dtype=torch.float32)
+        if num_distill > 0:
+            teacher_hidden, teacher_weight, teacher_bias = self._teacher_hidden_and_head(model, teacher_fwd_inputs)
+            teacher_tokens = torch.roll(teacher_model_inputs['labels'], shifts=-1, dims=1) != -100
+            if teacher_text_mask is not None:
+                teacher_tokens = teacher_tokens & ~torch.roll(teacher_text_mask, shifts=-1, dims=1)
+            assert teacher_tokens.sum() == num_distill, (
+                f'Label count mismatch: student={num_distill.item()}, teacher={teacher_tokens.sum().item()}. '
+                'Student and teacher must share the same response tokens.')
+            kwargs = dict(
+                student_input=student_hidden[distill_tokens],
+                student_weight=student_head.weight,
+                teacher_input=teacher_hidden[teacher_tokens],
+                teacher_weight=teacher_weight,
+                true_labels=shifted_labels[distill_tokens],
+                student_bias=student_bias,
+                teacher_bias=teacher_bias)
+            if self.args.sft_alpha > 0 and data_source != DataSource.STUDENT:
+                distill_loss, kd_loss, sft_loss = self.liger_jsd_sft_loss(**kwargs)
+                metrics['sft_loss'].update(sft_loss.detach())
+            else:
+                distill_loss = kd_loss = self.liger_jsd_loss(**kwargs)
+            metrics['kd_loss'].update(kd_loss.detach())
+            loss = loss + distill_loss * (num_distill / num_total)
+        if num_text > 0:
+            text_loss = self.liger_ce_loss(student_head.weight, student_hidden[text_tokens],
+                                           shifted_labels[text_tokens], student_bias)
+            metrics['text_loss'].update(text_loss.detach())
+            loss = loss + self.args.text_alpha * text_loss * (num_text / num_total)
+        if not loss.requires_grad:
+            loss = loss + student_hidden.sum() * 0  # nothing to learn from this micro-batch; keep the graph
+        return loss
+
     def _log_student_completions(self, generated_samples) -> None:
         """Log student completions from generated GKDSample list."""
         if not self.log_completions:
@@ -509,8 +627,6 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
 
         with self._template_context(template):
             student_encoded_list, teacher_encoded_list, has_opsd = encode_gkd_samples(samples, template)
-            if has_opsd and self.use_liger_gkd_loss:
-                raise ValueError('OPSD is not supported with Liger GKD loss.')
             encoded_inputs = to_device(template.data_collator(student_encoded_list), self.accelerator.device)
         if has_opsd:
             with self._template_context(template):
@@ -573,7 +689,14 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
             text_rows = [sample.is_text_row for sample in chunk_samples]
             if any(text_rows):
                 gkd_batch.text_token_mask = row_token_mask(encoded_inputs, text_rows)
-                gkd_batch.teacher_text_token_mask = row_token_mask(teacher_model_inputs, text_rows)
+                distill_samples = [sample for sample in chunk_samples if not sample.is_text_row]
+                if distill_samples and not self.use_teacher_api:
+                    # A local teacher never scores regular-text rows, so they are left out of its
+                    # batch: its forward then costs only the distilled rows.
+                    distill_encoded, distill_teacher_encoded = self._encode_samples(distill_samples)
+                    teacher_model_inputs = distill_teacher_encoded or distill_encoded
+                else:
+                    gkd_batch.teacher_text_token_mask = row_token_mask(teacher_model_inputs, text_rows)
             result: Dict[str, Any] = {
                 'model_inputs': encoded_inputs,
                 'gkd_batch': gkd_batch,
@@ -700,25 +823,26 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
         """Initialize liger loss if enabled."""
         args = self.args
         self.use_liger_gkd_loss = False
+        self._liger_same_input_teacher = False
         if getattr(args, 'use_liger_kernel', False):
-            if self.teacher_model is None:
-                raise ValueError('Liger GKD loss requires a local teacher model; teacher '
-                                 'API and self-distillation are not supported.')
+            if self.use_teacher_api:
+                raise ValueError('Liger GKD loss needs teacher hidden states; the teacher API is not supported.')
             if not _liger_kernel_available:
                 raise ImportError(
                     'Liger kernel is not installed. Please install liger-kernel by running: pip install liger-kernel')
-            assert self.args.sft_alpha == 0, 'SFT loss is not supported with liger loss'
             assert self.gkd_logits_topk is None, 'Top-k mode is not supported with liger loss'
-            self.liger_jsd_loss = LigerFusedLinearJSDLoss(
-                weight_hard_loss=0.0,
-                weight_soft_loss=1.0,
-                beta=self.beta,
-                ignore_index=-100,
-                temperature=self.temperature,
-                compiled=False,
-            )
+            jsd_kwargs = dict(beta=self.beta, ignore_index=-100, temperature=self.temperature, compiled=False)
+            self.liger_jsd_loss = LigerFusedLinearJSDLoss(weight_hard_loss=0.0, weight_soft_loss=1.0, **jsd_kwargs)
+            # Fused JSD + sft_alpha * CE for off-policy data, and fused CE for regular-text rows.
+            self.liger_jsd_sft_loss = LigerFusedLinearJSDLoss(
+                weight_hard_loss=args.sft_alpha, weight_soft_loss=1.0, return_soft_hard_loss=True, **jsd_kwargs)
+            self.liger_ce_loss = LigerFusedLinearCrossEntropyLoss(reduction='mean')
             self._forward_redirection = _ForwardRedirection()
             self.use_liger_gkd_loss = True
+            # The configuration the original fused path covers; everything else (self-distillation,
+            # EMA teacher, OPSD views, SFT mixing, regular-text rows) goes through _compute_fused_loss.
+            self._liger_same_input_teacher = (
+                self.teacher_model is not None and self.teacher_ema_decay is None and args.sft_alpha == 0)
 
     def _prepare_logging(self):
         """Initialize logging components for on-policy rollout tracking."""

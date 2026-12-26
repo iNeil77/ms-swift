@@ -414,8 +414,6 @@ class RLHFArguments(TeacherModelArguments, GRPOArguments, PPOArguments, RewardMo
         if not teacher_set:
             if self.rlhf_type == 'gkd':
                 logger.info('No teacher_model specified. Using self-distillation mode (teacher = student).')
-                if self.use_liger_kernel:
-                    raise ValueError('Self-distillation mode with liger kernel loss is not supported yet')
             if self.rlhf_type == 'grpo' and self.num_generations == 1:
                 raise ValueError('num_generations must be greater than 1 for GRPO')
             return

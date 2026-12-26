@@ -432,7 +432,13 @@ $$
 
 即每个 token 权重相同；batch 中没有普通文本样本时，结果与原有 GKD 损失完全一致。SFT 项仍只作用于离线（数据集）步。三部分分别记录为 `kd_loss`、`sft_loss`、`text_loss`。
 
-没有 `distill` 列的样本行为不变。这两个选项均不支持 Liger GKD loss（`--use_liger_kernel`）：它不支持自蒸馏（EMA 教师属于自蒸馏），也不支持普通文本样本。
+没有 `distill` 列的样本行为不变。本地教师（学生权重、固定拷贝、EMA）只在蒸馏样本上前向，普通文本样本不产生教师开销。
+
+**用于长序列的 Liger 融合损失**
+
+设置 `--use_liger_kernel true` 后，KD、SFT 和文本三项损失均由最后一层隐状态经 Liger 的分块融合算子计算，不再生成完整词表的 logits。计算前先分别选出学生与教师的监督位置，因此同样适用于教师上下文不同的 OPSD。支持所有本地教师（学生权重、固定拷贝、LoRA 基座、EMA）、`--sft_alpha` 以及普通文本样本；不支持 `--gkd_logits_topk` 和 `--teacher_model_server`。
+
+损失值与梯度和不开启该选项时一致（float32 下相差约 1e-6）。损失部分的显存不再随监督 token 数增长：在 4 条约 5K token 的样本（Qwen3-0.6B，词表 152K，一半为蒸馏样本）上，峰值显存从 135 GiB 降至 34 GiB，单步耗时减少约 18%。注意该选项同时会把模型的 RMSNorm / MLP / RoPE 换成 Liger 算子，bf16 下的数值会有细微变化。
 
 **示例：EMA 教师的 OPSD，一半步数在线采样，并混合普通文本**
 
