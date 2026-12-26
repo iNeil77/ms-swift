@@ -42,8 +42,9 @@
 #       -f docker/Dockerfile docker/
 #
 # Docker caches the clone in step 10 by its command text, not by what the
-# branch points at. After pushing new commits to SWIFT_REF, rebuild with
-# --build-arg SWIFT_REF=<commit sha> (or --no-cache) to pick them up.
+# branch points at. After new commits on SWIFT_REF, rebuild with
+# --build-arg SWIFT_REVISION=$(git rev-parse HEAD) to pick them up; the build
+# then also checks that the image holds exactly that commit.
 #
 # Smoke test:
 #   docker run --gpus all --rm -it ineil77/ms-swift:v4.6.2-multiturn-sft-long \
@@ -421,7 +422,12 @@ ARG SWIFT_REF=v4.6.2-multiturn-sft
 #       --build-arg SWIFT_REPO=git://127.0.0.1:9418/ms-swift \
 #       --build-arg SWIFT_ORIGIN=https://github.com/iNeil77/ms-swift.git ...
 ARG SWIFT_ORIGIN=
+# Docker caches this step by its text and build args, not by what SWIFT_REF points at. After new
+# commits on the branch, pass --build-arg SWIFT_REVISION=$(git rev-parse HEAD): the changed value
+# reruns the step, and the build fails unless the checkout is exactly that commit.
+ARG SWIFT_REVISION=
 RUN --mount=type=cache,target=/root/.cache/pip \
+    echo "ms-swift revision requested: ${SWIFT_REVISION:-<whatever ${SWIFT_REF} points at>}" && \
     if git clone --depth 1 --branch ${SWIFT_REF} ${SWIFT_REPO} /opt/ms-swift 2>/dev/null; then \
         echo "Cloned ${SWIFT_REF} as branch/tag"; \
     else \
@@ -434,6 +440,9 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         git checkout FETCH_HEAD; \
     fi && \
     cd /opt/ms-swift && \
+    if [ -n "${SWIFT_REVISION}" ] && [ "$(git rev-parse HEAD)" != "${SWIFT_REVISION}" ]; then \
+        echo "Expected ms-swift at ${SWIFT_REVISION}, got $(git rev-parse HEAD)" >&2; exit 1; \
+    fi && \
     if [ -n "${SWIFT_ORIGIN}" ]; then git remote set-url origin "${SWIFT_ORIGIN}"; fi && \
     python -m pip install --no-deps -e . && \
     python -m pip install --no-deps "datasets==${DATASETS_VERSION}" && \
