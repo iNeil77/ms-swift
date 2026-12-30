@@ -37,7 +37,7 @@
 #
 #   cd /path/to/ms-swift
 #   docker buildx build --progress=plain \
-#       -t ineil77/ms-swift:v4.6.2-multiturn-sft-long \
+#       -t ineil77/ms-swift:v4.6.2-fixedstate \
 #       --load \
 #       -f docker/Dockerfile docker/
 #
@@ -47,7 +47,7 @@
 # then also checks that the image holds exactly that commit.
 #
 # Smoke test:
-#   docker run --gpus all --rm -it ineil77/ms-swift:v4.6.2-multiturn-sft-long \
+#   docker run --gpus all --rm -it ineil77/ms-swift:v4.6.2-fixedstate \
 #       python -c "import swift; from swift.template.register import TEMPLATE_MAPPING; \
 #                  from swift.agent_template import agent_template_map; \
 #                  print('octolong template registered:', 'octolong' in TEMPLATE_MAPPING); \
@@ -94,11 +94,14 @@ ENV TZ=Etc/UTC \
 # layer below; setting CC/CXX up front lets every subsequent compile pick it
 # up automatically.
 # ---------------------------------------------------------------------------
+# MAX_JOBS is the number of parallel compile jobs of every source build below (deepspeed, flash-attn,
+# causal-conv1d, mamba-ssm). Set it to the build machine's core count: --build-arg MAX_JOBS=$(nproc).
+ARG MAX_JOBS=160
 ENV CUDA_HOME=/usr/local/cuda \
     PATH=/usr/lib/ccache:/usr/local/cuda/bin:$PATH \
     LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/cuda/extras/CUPTI/lib64:$LD_LIBRARY_PATH \
     TORCH_CUDA_ARCH_LIST="8.0 8.6 8.9 9.0 10.0 10.3+PTX" \
-    MAX_JOBS=160 \
+    MAX_JOBS=${MAX_JOBS} \
     NVCC_THREADS=8 \
     CCACHE_DIR=/root/.ccache \
     CCACHE_MAXSIZE=20G
@@ -400,6 +403,49 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python -m pip install --no-deps qwen-asr
 
 # ---------------------------------------------------------------------------
+# 9b. Test tooling and the keys_values reference.
+#
+# The branch's tests (tests/kv_evict) run inside this image: `python -m pytest
+# tests/kv_evict`. Its test tooling is requirements/tests.txt.
+#
+# The fixed-state code (swift/kv_evict) ports the eviction policies of
+# awslabs/keys_values, and part of its tests compare against files written by
+# keys_values itself. keys_values needs LitGPT and its own torch pin, so it
+# gets a separate venv, /opt/kv-venv, next to a checkout at the commit the
+# port was made from. Nothing in ms-swift imports it. To produce the reference
+# files and run the comparison:
+#   env LD_LIBRARY_PATH= CUDA_VISIBLE_DEVICES= /opt/kv-venv/bin/python \
+#       tests/kv_evict/golden/make_keys_values_golden.py /tmp/golden
+#   KV_EVICT_GOLDEN_DIR=/tmp/golden python -m pytest tests/kv_evict
+# (LD_LIBRARY_PATH is cleared because the image's CUDA toolkit libraries do
+# not match the CUDA runtime bundled with that torch. The image-wide
+# PIP_CONSTRAINT pins the main stack and is unset for this venv.)
+# Build with --build-arg KEYS_VALUES_REF= to leave the reference out (~7 GB).
+# ---------------------------------------------------------------------------
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip install pytest expecttest flake8 "isort>=4.3.21" "yapf==0.30.0"
+
+ARG KEYS_VALUES_REPO=https://github.com/awslabs/keys_values.git
+ARG KEYS_VALUES_REF=51bb41b16d09b8d5800d907094b9b2aa0793f27d
+RUN --mount=type=cache,target=/root/.cache/pip \
+    if [ -n "${KEYS_VALUES_REF}" ]; then \
+        unset PIP_CONSTRAINT && \
+        python -m venv /opt/kv-venv && \
+        /opt/kv-venv/bin/python -m pip install --upgrade pip && \
+        /opt/kv-venv/bin/python -m pip install torch==2.10.0 torchmetrics==1.8.2 torchvision==0.25.0 && \
+        echo "torch==2.10.0" > /tmp/kv-constraints.txt && \
+        /opt/kv-venv/bin/python -m pip install -c /tmp/kv-constraints.txt "litgpt[all,test,extra]" pytest && \
+        git init /opt/keys_values && cd /opt/keys_values && \
+        git remote add origin ${KEYS_VALUES_REPO} && \
+        git fetch --depth 1 origin ${KEYS_VALUES_REF} && git checkout FETCH_HEAD && \
+        /opt/kv-venv/bin/python -m pip install -c /tmp/kv-constraints.txt -e . && \
+        env LD_LIBRARY_PATH= /opt/kv-venv/bin/python -c "import torch, litgpt, keys_values; print('keys_values reference ready, torch', torch.__version__)" && \
+        rm -f /tmp/kv-constraints.txt; \
+    else \
+        echo "keys_values reference not installed (KEYS_VALUES_REF is empty)"; \
+    fi
+
+# ---------------------------------------------------------------------------
 # 10. ms-swift fork at the multiturn-sft branch.
 # Installed in editable mode so users can patch swift/template/* at runtime
 # (e.g. by mounting a different branch of the fork over /opt/ms-swift).
@@ -413,7 +459,7 @@ ARG SWIFT_REPO=https://github.com/iNeil77/ms-swift.git
 # SWIFT_REF accepts a branch name, tag, or full commit SHA. The clone uses a
 # detect-and-fetch pattern: try a shallow branch/tag clone first, fall back to
 # fetching a specific revision (works for arbitrary commit SHAs).
-ARG SWIFT_REF=v4.6.2-multiturn-sft
+ARG SWIFT_REF=v4.6.2-fixedstate
 # SWIFT_ORIGIN (optional) is the remote URL recorded in the image's checkout
 # when the build clones from somewhere else, e.g. a mirror or a local
 # `git daemon` serving a branch that is not pushed yet:
@@ -421,6 +467,10 @@ ARG SWIFT_REF=v4.6.2-multiturn-sft
 #   docker buildx build --network=host \
 #       --build-arg SWIFT_REPO=git://127.0.0.1:9418/ms-swift \
 #       --build-arg SWIFT_ORIGIN=https://github.com/iNeil77/ms-swift.git ...
+# --network=host is part of the cache key of every RUN step, so adding it to a build rebuilds all layers.
+# To reuse the layers of an earlier build without it, serve the checkout on the Docker bridge instead:
+#   git daemon --listen=172.17.0.1 --base-path=$(dirname $PWD) --export-all $PWD &
+#   docker buildx build --build-arg SWIFT_REPO=git://172.17.0.1:9418/ms-swift ...
 ARG SWIFT_ORIGIN=
 # Docker caches this step by its text and build args, not by what SWIFT_REF points at. After new
 # commits on the branch, pass --build-arg SWIFT_REVISION=$(git rev-parse HEAD): the changed value
@@ -453,7 +503,9 @@ RUN --mount=type=cache,target=/root/.cache/pip \
                assert 'octolong' in TEMPLATE_MAPPING, 'octolong template not registered'; \
                assert 'octolong' in agent_template_map, 'octolong agent_template not registered'; \
                assert 'qwen3_5_text' in MODEL_MAPPING, 'qwen3_5_text model_type not registered'; \
-               print('octolong template + agent_template + qwen3_5_text registered OK')"
+               print('octolong template + agent_template + qwen3_5_text registered OK')" && \
+    python -c "import importlib.util as u; \
+               print('swift.kv_evict (fixed-state training):', 'present' if u.find_spec('swift.kv_evict') else 'not in this checkout')"
 
 # ---------------------------------------------------------------------------
 # 11. Final cleanup pass.
