@@ -21,6 +21,7 @@ Swift DOCUMENTATION
    Instruction/Pre-training-and-Fine-tuning.md
    Instruction/GRPO/index.rst
    Instruction/Distillation.md
+   Instruction/Fixed-state-training.md
    Instruction/RLHF.md
    Instruction/Inference-and-deployment.md
    Instruction/Sample.md

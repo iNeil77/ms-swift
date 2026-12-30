@@ -314,6 +314,24 @@ ENV:
 - hub_model_id: 默认为None。
 - hub_private_repo: 默认为False。
 
+#### 可淘汰KV缓存参数
+
+通过带淘汰的有界 KV 缓存进行训练，适用于 SFT 与 GRPO。详见[固定状态训练](./Fixed-state-training.md)。
+
+- kv_evict_policy: 淘汰策略，可选 `none`、`lastrec`、`h2o`、`h2o_vlen`。默认为 `none`，即训练稠密模型。
+- kv_cache_length: 每个注意力层、每条序列、每个 KV 头的缓存槽位数。默认为4096。
+- kv_grace_period: 打分类策略下，最近的若干 token 存放在这么多个保留槽位中，不会被淘汰。默认为0。
+- kv_keep_initial_fraction: 打分类策略下，缓存被一个块写满后的第一次淘汰从槽位 `int(K * fraction)` 开始。默认为0.05。
+- kv_normalize_scores: 打分类策略下，是否把分数除以该 token 被多少个 query 看到过。默认为False。
+- kv_score_reset: `as_shipped`（默认）复现 keys_values 的行为，即新 token 占用 grace 槽位时不清零该槽位的分数；`reset` 为其文档所述的行为。
+- kv_init_grace_tokens: `lastrec` 策略下永不淘汰的起始 token 数。默认为 `min(16, max(K // 8, 1))`。
+- kv_prefill_chunk_size: 序列在第一个块（最多 K 个 token）之后按多大的块读入。默认为1024。
+- kv_max_chunk_size: 打分类策略：对应 keys_values 的 `max_chunk_size`。缓存取出这么多个分数最低的槽位（不按分数排序）并淘汰其中靠前的若干个；当分块比该值短时（序列的最后一个分块、解码出的单个 token），被淘汰的是其中槽位下标最小的，而不是分数最低的。默认为None：SFT 时取 `kv_prefill_chunk_size`（与 keys_values 的微调驱动一致），GRPO 时关闭；0 表示关闭。
+- kv_score_kernel: 打分类策略：如何计算每个缓存 token 收到的注意力。`eager`（默认）与 keys_values 一样以 float32 的 logits 显式计算；`tf32` 在 tensor core 上做 float32 矩阵乘法（半精度模型；SFT 每步快 1.1 到 1.2 倍，32k token 的序列中 1.5%、128k token 的序列中 8% 的淘汰决策不同）；`sdpa`（仅 SFT）在模型自身精度下从带掩码的注意力调用中读出（半精度下约 3% 不同）。
+- replay_attn_impl: 固定淘汰决策下注意力的实现，可选 `dense`、`chunked`、`gather`（默认）。
+- replay_attn_chunk: `chunked` 与 `gather` 的 query 块大小。默认为1024。
+- replay_attn_kernel: `sdpa`（默认）或 `eager`（显式展开的参考实现）。
+
 ### Tuner参数
 - 🔥freeze_llm: 该参数只对多模态模型生效，可用于全参数训练和LoRA训练，但会产生不同的效果。若是全参数训练，将freeze_llm设置为True会将LLM部分权重进行冻结；若是LoRA训练且`target_modules`设置为'all-linear'，将freeze_llm设置为True将会取消在LLM部分添加LoRA模块。该参数默认为False。
 - 🔥freeze_vit: 该参数只对多模态模型生效，可用于全参数训练和LoRA训练，但会产生不同的效果。若是全参数训练，将freeze_vit设置为True会将vit部分权重进行冻结；若是LoRA训练且`target_modules`设置为'all-linear'，将freeze_vit设置为True将会取消在vit部分添加LoRA模块。该参数默认为True。
@@ -705,6 +723,14 @@ reward模型参数将在PPO、GRPO中使用；teacher模型参数在GKD与GRPO�
 - log_entropy: 记录训练中的熵值变化动态，默认为False，具体参考[文档](./GRPO/GetStarted/GRPO.md#logged-metrics)
 - rollout_importance_sampling_mode: 训推不一致校正模式，可选项为 `token_truncate`、`token_mask`、`sequence_truncate`、`sequence_mask`。默认为None，不启用校正。具体参考[文档](./GRPO/AdvancedResearch/training_inference_mismatch.md)
 - rollout_importance_sampling_threshold: 重要性采样权重的阈值，用于截断或屏蔽极端权重。默认为2.0。
+- kv_evict_every: 设置了 `kv_evict_policy` 时，1（默认）表示每解码一个 token 淘汰一次；更大的值表示在一个块的第一个 token 处确定该块的全部被淘汰者。
+- kv_share_prompt_prefill: 相同的 prompt 只读入一次，并把缓存复制给对应的 rollout。默认为True。
+- kv_rollout_batch_size: 带淘汰的引擎一起解码的序列数；0（默认）表示一个 rank 上的所有序列一起解码。
+- eviction_replay: 是否在训练前向中把 rollout 的淘汰记录作为注意力掩码。默认为True，仅消融实验时关闭。
+- eviction_record_source: `rollout`（默认）跟随采样时的淘汰决策；`trainer_chunked` 跟随把采样序列按块重读一遍时的决策，即 keys_values 梯度计算的做法。
+- reuse_rollout_logps: 是否用采样 log-prob 作为 old log-prob，而不再运行一次无梯度前向。默认为False。
+- replay_audit_interval: 开启 `reuse_rollout_logps` 时，仍每隔这么多次生成运行一次 old log-prob 前向。默认为10。
+- replay_gap_floor: 训练器与采样 log-prob 平均绝对差的噪声底。设置后，差距超过 2 倍时开启截断重要性采样，超过 10 倍时终止训练。默认为None。
 - log_rollout_offpolicy_metrics: 当 `rollout_importance_sampling_mode` 未设置时，是否记录训推不一致诊断指标（KL、PPL、χ²等）。当设置了 `rollout_importance_sampling_mode` 时，指标会自动记录。默认为False。
 - off_policy_sequence_mask_delta: Off-Policy Sequence Masking 阈值，来自 [DeepSeek-V3.2 论文](https://arxiv.org/abs/2512.02556)。当设置此值时，会计算每个序列的 `mean(old_policy_logps - policy_logps)`，若该值大于阈值且该序列的优势为负，则 mask 掉该序列不参与损失计算。具体参考[文档](./GRPO/AdvancedResearch/training_inference_mismatch.md#off-policy-sequence-masking)
 

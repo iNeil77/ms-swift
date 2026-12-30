@@ -319,6 +319,24 @@ Other important parameters:
 - hub_model_id: Model ID on the hub. Default is `None`.
 - hub_private_repo: Whether the repo is private. Default is `False`.
 
+#### Evicting KV Cache Arguments
+
+Training through a bounded KV cache with eviction, for SFT and GRPO. See [Fixed-state training](./Fixed-state-training.md).
+
+- kv_evict_policy: Eviction policy: `none`, `lastrec`, `h2o` or `h2o_vlen`. `none` (default) trains the dense model.
+- kv_cache_length: Number of cache slots per attention layer, sequence and KV head. Default is 4096.
+- kv_grace_period: For score policies, the most recent tokens are held in this many reserved slots and cannot be evicted. Default is 0.
+- kv_keep_initial_fraction: For score policies, the first eviction after a chunk that fills the cache starts at slot `int(K * fraction)`. Default is 0.05.
+- kv_normalize_scores: For score policies, divide scores by the number of queries a token has been exposed to. Default is False.
+- kv_score_reset: `as_shipped` (default) reproduces keys_values, which does not reset the score of a grace slot when a new token takes it; `reset` is the documented behaviour.
+- kv_init_grace_tokens: For `lastrec`, the number of initial tokens that are never evicted. Default is `min(16, max(K // 8, 1))`.
+- kv_prefill_chunk_size: Chunk a sequence is read in after the first chunk, which takes up to K tokens. Default is 1024.
+- kv_max_chunk_size: Score policies: keys_values' `max_chunk_size`. The cache takes that many lowest-scoring slots without ordering them by score and evicts the first ones, which for a chunk shorter than this (the last chunk of a sequence, a decoded token) are the lowest slot indices among them rather than the lowest scores. Default is None: `kv_prefill_chunk_size` for SFT (as keys_values' fine-tuning driver), off for GRPO; 0 turns it off.
+- kv_score_kernel: Score policies: how the attention each cached token receives is computed. `eager` (default) writes it out with float32 logits as keys_values does; `tf32` does the float32 matrix product on tensor cores (half-precision models; 1.1 to 1.2 times faster per SFT step, 1.5% of the eviction decisions of a 32k-token sequence and 8% of a 128k-token sequence differ); `sdpa` (SFT only) reads it off a masked attention call in the model's dtype (about 3% differ in half precision).
+- replay_attn_impl: `dense`, `chunked` or `gather` (default): implementations of the attention under fixed eviction decisions.
+- replay_attn_chunk: Query chunk of `chunked` and `gather`. Default is 1024.
+- replay_attn_kernel: `sdpa` (default) or `eager` (the written-out reference).
+
 ### Tuner Arguments
 
 - 🔥freeze_llm: This argument only takes effect for multimodal models and can be used in both full-parameter and LoRA training, but with different behaviors. In full-parameter training, setting `freeze_llm=True` freezes the LLM component's weights. In LoRA training with `target_modules=['all-linear']`, setting `freeze_llm=True` prevents LoRA modules from being added to the LLM part. Default is `False`.
@@ -722,6 +740,14 @@ The hyperparameters for the reward function can be found in the [Reward function
 - log_entropy: Logs the entropy values during training. The default is False. For more information, refer to the [documentation](./GRPO/GetStarted/GRPO.md#logged-metrics).
 - rollout_importance_sampling_mode: Training-inference mismatch correction mode. Options are `token_truncate`, `token_mask`, `sequence_truncate`, `sequence_mask`. Default is None (disabled). For details, refer to the [documentation](./GRPO/AdvancedResearch/training_inference_mismatch.md).
 - rollout_importance_sampling_threshold: Threshold for importance sampling weights, used for truncating or masking extreme weights. Default is 2.0.
+- kv_evict_every: With `kv_evict_policy`, 1 (default) evicts after every decoded token; a larger value fixes the victims of a block of that many tokens at its first token.
+- kv_share_prompt_prefill: Read identical prompts once and copy the cache to their rollouts. Default is True.
+- kv_rollout_batch_size: Sequences the evicting engine decodes together; 0 (default) decodes all sequences of a rank at once.
+- eviction_replay: Apply the rollout's eviction record as the attention mask of the training forwards. Default is True; turn off only for ablations.
+- eviction_record_source: `rollout` (default) follows the eviction decisions of the sampling pass; `trainer_chunked` follows those of a chunked re-read of the sampled sequence, as keys_values' gradient pass does.
+- reuse_rollout_logps: Use the sampling log-probs as old log-probs instead of running a no-grad forward. Default is False.
+- replay_audit_interval: With `reuse_rollout_logps`, still run the old-log-prob forward every this many generations. Default is 10.
+- replay_gap_floor: Noise floor of the mean absolute gap between trainer and sampling log-probs. If set, a gap above 2 times the floor turns on truncated importance sampling and one above 10 times stops the run. Default is None.
 - log_rollout_offpolicy_metrics: Whether to log training-inference mismatch diagnostic metrics (KL, PPL, χ², etc.) when `rollout_importance_sampling_mode` is not set. When `rollout_importance_sampling_mode` is set, metrics are always logged. Default is False.
 - off_policy_sequence_mask_delta: Off-Policy Sequence Masking threshold from [DeepSeek-V3.2 paper](https://arxiv.org/abs/2512.02556). When set, computes `mean(old_policy_logps - policy_logps)` for each sequence. If this value exceeds the threshold AND the sequence has negative advantage, the sequence is masked out from loss computation. Default is None (disabled). For details, refer to the [documentation](./GRPO/AdvancedResearch/training_inference_mismatch.md#off-policy-sequence-masking).
 
