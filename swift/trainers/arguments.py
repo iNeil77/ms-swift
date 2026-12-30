@@ -9,6 +9,7 @@ from transformers.training_args_seq2seq import Seq2SeqTrainingArguments as HfSeq
 from transformers.utils import is_torch_musa_available
 from typing import Dict, List, Literal, Optional, Union
 
+from swift.kv_evict.arguments import KVEvictArgumentsMixin
 from swift.loss import loss_map
 from swift.utils import get_dist_setting, get_logger, is_liger_available, is_mp, json_parse_to_dict
 
@@ -16,7 +17,7 @@ logger = get_logger()
 
 
 @dataclass
-class TrainArgumentsMixin:
+class TrainArgumentsMixin(KVEvictArgumentsMixin):
     """A dataclass mixin for configuring model training parameters.
 
     Args:
@@ -275,6 +276,7 @@ class TrainArgumentsMixin:
     def __post_init__(self):
         if hasattr(self, 'output_dir'):
             self.output_dir = os.path.abspath(os.path.expanduser(self.output_dir))
+        self._check_kv_evict_common()
         if is_mp() and self.use_liger_kernel:
             raise ValueError('liger_kernel does not support device_map. '
                              'Please use DDP/DeepSpeed for multi-GPU training.')

@@ -157,6 +157,29 @@ class RolloutTrainerArgumentsMixin(VllmArguments):
         steps_per_generation (Optional[int]): The number of training steps (micro-batches) that reuse the same
             set of generated samples. Only one of `steps_per_generation` and `generation_batch_size` should be set.
             Defaults to `gradient_accumulation_steps`.
+        kv_evict_policy and the other `kv_*` cache arguments: see `KVEvictArgumentsMixin`. With a policy set,
+            in-process rollouts are generated through a cache of `kv_cache_length` slots per attention layer,
+            sequence and KV head, and record when each token was evicted. Requires `use_vllm=False`.
+        kv_evict_every (int): 1 evicts after every decoded token. A larger value fixes the victims of a block
+            of that many tokens at the block's first token. Defaults to 1.
+        kv_share_prompt_prefill (bool): Read identical prompts once and copy the cache to their rows.
+            Defaults to True.
+        kv_rollout_batch_size (int): Sequences decoded together by the evicting engine; 0 decodes all the
+            sequences of a rank at once. Defaults to 0.
+        eviction_replay (bool): Apply the eviction record as the attention mask of the training forwards (policy,
+            old log-probs, reference model, teacher), so that they compute what the rollout computed. Turn off
+            only for ablations: the forward is then dense while the samples come from the evicting cache.
+            Defaults to True.
+        eviction_record_source (Literal['rollout', 'trainer_chunked']): Whose eviction decisions the training
+            forward follows: those of the rollout, or those of a chunked re-read of the sampled sequence
+            (what keys_values' gradient pass does). Defaults to 'rollout'.
+        reuse_rollout_logps (bool): Use the rollout's sampling log-probs as old log-probs instead of running a
+            no-grad forward for them. Exact under replay with the rollout's record. Defaults to False.
+        replay_audit_interval (int): With `reuse_rollout_logps`, still run the old-log-prob forward every this
+            many generations and check it against the rollout log-probs. Defaults to 10.
+        replay_gap_floor (Optional[float]): Mean absolute log-prob gap between two dense paths that are
+            mathematically identical on this hardware (the noise floor). If set, a replay gap above 2 times
+            the floor is reported and one above 10 times the floor stops the run. Defaults to None.
     """
     # generation args
     top_k: int = -1
@@ -196,6 +219,37 @@ class RolloutTrainerArgumentsMixin(VllmArguments):
     steps_per_generation: Optional[int] = None
 
     teacher_tag_key: str = 'dataset'
+
+    # Fixed-state rollouts: bounded KV cache with eviction, replayed in the training forward. The cache and
+    # policy arguments (`kv_evict_policy`, `kv_cache_length`, ...) are in `KVEvictArgumentsMixin`.
+    kv_evict_every: int = 1
+    kv_share_prompt_prefill: bool = True
+    kv_rollout_batch_size: int = 0
+    eviction_replay: bool = True
+    eviction_record_source: Literal['rollout', 'trainer_chunked'] = 'rollout'
+    reuse_rollout_logps: bool = False
+    replay_audit_interval: int = 10
+    replay_gap_floor: Optional[float] = None
+
+    def _check_kv_evict(self):
+        """Reject settings under which the recorded log-probs or the replayed forward would be wrong."""
+        if not self.kv_evict_enabled:
+            return
+        if self.use_vllm:
+            raise ValueError('kv_evict_policy generates in process; it cannot be combined with use_vllm. '
+                             'vLLM evicts whole blocks shared by all heads and cannot express these policies.')
+        if (self.top_k or -1) > 0 or (self.top_p is not None and self.top_p < 1.0) or (self.min_p or 0.0) > 0:
+            raise ValueError('With kv_evict_policy, rollouts must sample from the full softmax: set top_k=-1, '
+                             'top_p=1.0 and min_p=0. Truncated sampling is not what the trainer differentiates.')
+        if self.repetition_penalty not in (None, 1.0):
+            raise ValueError('With kv_evict_policy, repetition_penalty must be 1.0.')
+        if self.async_generate:
+            raise ValueError('kv_evict_policy does not support async_generate.')
+        if self.kv_score_kernel == 'sdpa':
+            raise ValueError("kv_score_kernel='sdpa' is for supervised training; rollouts use 'eager' or 'tf32'.")
+        if getattr(self, 'use_liger_kernel', False) and self.eviction_replay:
+            raise ValueError('The Liger GRPO loss runs its own forward without the eviction record; '
+                             'set use_liger_kernel=false with kv_evict_policy.')
 
     def _init_generation_batch_params(self):
         num_generations = getattr(self, 'num_generations', 1)
@@ -491,3 +545,4 @@ class GRPOArgumentsMixin(RolloutTrainerArgumentsMixin):
         # default propagates to GRPOConfig too (not just RLHFArguments).
         if self.use_gym_env is None and self.gym_env is not None:
             self.use_gym_env = True
+        self._check_kv_evict()

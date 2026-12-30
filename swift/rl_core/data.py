@@ -60,6 +60,9 @@ class OnPolicySample:
     add_eos: bool = False
     rollout_infos: Dict[str, Any] = field(default_factory=dict)
     routed_experts: Optional[Any] = None  # R3 router replay (per-sample, pre-collation)
+    # Eviction times of the rollout (`swift.kv_evict.EvictionRecord`), replayed as the attention mask of the
+    # training forward. Kept on the CPU: samples are pickled between the ranks of a sequence-parallel group.
+    eviction_record: Optional[Any] = None
 
     # --- per-sample template.encode output, used for model forward kwargs ---
     encoded: Optional[Dict[str, Any]] = None
@@ -240,6 +243,9 @@ class OnPolicySample:
         routed_experts = getattr(choice, 'routed_experts', None)
         if routed_experts is not None:
             self.routed_experts = routed_experts
+
+        # Eviction replay: a record always belongs to the generation that produced it.
+        self.eviction_record = getattr(choice, 'eviction_record', None)
 
         # rollout_infos may carry scheduler-overridden multi-modal data
         if rollout_output.rollout_infos:

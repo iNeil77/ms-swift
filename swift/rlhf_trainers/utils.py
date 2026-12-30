@@ -2303,6 +2303,7 @@ def collate_to_grpo_micro_batch(
     padding_to: Optional[int] = None,
     router_replay_mode: str = 'disabled',
     use_logits_to_keep: bool = False,
+    eviction_replay_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], GRPOBatch]:
     """Collate ``List[OnPolicySample]`` into ``(model_inputs, grpo_batch)``.
 
@@ -2314,6 +2315,12 @@ def collate_to_grpo_micro_batch(
       needs no key filtering.
     - ``grpo_batch`` (:class:`GRPOBatch`): ``completion_mask`` / ``truncated_mask`` /
       ``seq_lengths`` / ``rollout_per_token_logps`` derived purely from the collated batch.
+
+    ``eviction_replay_kwargs``, if given, turns on eviction replay: the samples' eviction records are laid out
+    on the collated batch and added to ``model_inputs`` as a :class:`swift.kv_evict.ReplayBatch`, which every
+    forward of this batch then applies as its attention mask. The dict is passed to the ``ReplayBatch``
+    (``impl``, ``chunk``). A sample without a record, or whose tokens are not the ones the engine processed,
+    raises.
 
     ``use_logits_to_keep`` selects the completion_mask frame (see
     :func:`build_completion_mask_and_seq_lengths`):
@@ -2359,6 +2366,19 @@ def collate_to_grpo_micro_batch(
     )
     if routed_experts is not None:
         model_inputs['routed_experts'] = routed_experts
+
+    if eviction_replay_kwargs is not None:
+        from swift.kv_evict import KV_EVICT_KEY, build_replay_batch
+        position_ids = model_inputs.get('text_position_ids')
+        if position_ids is None:
+            position_ids = model_inputs.get('position_ids')
+        model_inputs[KV_EVICT_KEY] = build_replay_batch([getattr(s, 'eviction_record', None) for s in samples],
+                                                        model_inputs['input_ids'],
+                                                        attention_mask=model_inputs.get('attention_mask'),
+                                                        position_ids=position_ids,
+                                                        padding_free=template.padding_free,
+                                                        device=device,
+                                                        **eviction_replay_kwargs)
 
     grpo_batch = GRPOBatch(
         completion_mask=completion_mask,

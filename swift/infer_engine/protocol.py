@@ -432,6 +432,8 @@ class ChatCompletionResponseChoice:
     logprobs: Optional[Dict[str, List[Dict[str, Any]]]] = None
     token_ids: Optional[List[int]] = None
     routed_experts: Optional[NumpyArray] = None
+    # Eviction times of the sequence, set by the evicting engine (`swift.kv_evict.EvictionRecord`).
+    eviction_record: Optional[Any] = None
 
     def to_cmpl_choice(self) -> 'CompletionResponseChoice':
         self = deepcopy(self)

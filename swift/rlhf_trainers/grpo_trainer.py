@@ -38,6 +38,8 @@ from trl.trainer.grpo_trainer import RepeatSampler, nanmax, nanmin
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from swift.dataset import RowPreprocessor
+from swift.kv_evict.config import KV_EVICT_KEY
+from swift.kv_evict.trainer_utils import replay_forward_inputs
 from swift.rewards import orms, rm_plugins
 from swift.rl_core.advantage import (apply_rlsd_reweight, compute_advantages, compute_advantages_dynamic,
                                      compute_reward_metrics, compute_sdar_loss, compute_teacher_kl_per_token,
@@ -116,6 +118,9 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         # functions it is the sole signal. Same gating as GKD: teacher set -> teacher branch.
         self._setup_teacher()
         self.teacher_kl_coef = args.teacher_kl_coef
+        # Fixed-state rollouts (evicting KV cache) and the replay of their eviction decisions. After
+        # `prepare_rollout` and `_setup_teacher`, whose results it reads.
+        self._prepare_eviction_replay()
         if not self.reward_funcs and not self.use_gym_env and not self._has_teacher:
             raise ValueError('You must specify reward_funcs or reward_model')
 
@@ -729,12 +734,22 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                     encoded_inputs.pop('_extra_kwargs', None)  # pop add_eos
                     s.encoded = encoded_inputs
                 model_inputs, grpo_batch = collate_to_grpo_micro_batch(
-                    batch, template, device=self.accelerator.device, use_logits_to_keep=True)
+                    batch,
+                    template,
+                    device=self.accelerator.device,
+                    use_logits_to_keep=True,
+                    eviction_replay_kwargs=self._replay_kwargs)
+                if self._replay_kwargs is not None:
+                    model_inputs[KV_EVICT_KEY].head_offset_fn = self._replay_head_offset_fn
                 # OPSD: the local teacher forwards its own (teacher_prompt + same response)
                 # encoding, so collate a separate teacher micro-batch (different length).
                 has_opsd_batch = build_opsd_samples(batch)
                 is_opsd = (has_opsd_batch and (self._has_teacher_explicit() or self._is_dynamic_self_distillation))
                 if is_opsd:
+                    if self.eviction_replay:
+                        raise NotImplementedError(
+                            'The OPSD teacher reads a different prompt (teacher_prompt), for which no rollout and '
+                            'so no eviction record exists. It cannot be combined with eviction replay.')
                     teacher_model_inputs, teacher_grpo_batch = self._collate_teacher_opsd_batch(batch, template)
 
             model_inputs.pop('labels', None)
@@ -747,10 +762,20 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                 batch_encoded_inputs['_chunk_samples'] = batch
             origin_data = batch if (self.dynamic_num_samples and self.is_multimodal) else None
 
+            # Under replay the sampling log-probs are the trainer's log-probs at the rollout weights, so they
+            # can stand in for the old-log-prob forward; it still runs every `replay_audit_interval` generations.
+            reuse_rollout_logps = (
+                self.reuse_rollout_logps and grpo_batch.rollout_per_token_logps is not None
+                and self._generation_count % max(self.args.replay_audit_interval, 1) != 0)
             with torch.no_grad(), disable_gradient_checkpointing(self.model, self.args.gradient_checkpointing_kwargs):
-                grpo_batch.old_per_token_logps = (
-                    self._get_per_token_logps_and_entropies(
-                        self.model, model_inputs, grpo_batch, origin_data=origin_data)[0])
+                if reuse_rollout_logps:
+                    grpo_batch.old_per_token_logps = grpo_batch.rollout_per_token_logps.clone()
+                else:
+                    grpo_batch.old_per_token_logps = (
+                        self._get_per_token_logps_and_entropies(
+                            self.model, model_inputs, grpo_batch, origin_data=origin_data)[0])
+                    if self.eviction_config is not None:
+                        self._audit_replay(grpo_batch)
                 if self.beta == 0.0:
                     ref_per_token_logps = None
                 elif self.ref_model is not None:
@@ -778,6 +803,7 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                         teacher_model_inputs=teacher_model_inputs,
                         teacher_grpo_batch=teacher_grpo_batch)
             ga_batch_encoded_inputs.append(batch_encoded_inputs)
+        self._generation_count += 1
 
         # --- log completion lengths ---
         mode = 'train' if self.model.training else 'eval'
@@ -1563,9 +1589,15 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                 if compute_entropy:
                     entropies = entropies[:, start_idx:end_idx]
         else:
-            per_token_logps = per_token_logps[:, -logits_to_keep - 1:-1]
+            # Sequence parallelism right-pads the batch to a multiple of the world size, so the gathered
+            # tensors can be longer than the batch. Index from the original length, not from the padded end:
+            # with a pad of p tokens, slicing from the end would return the log-probs of positions shifted by p.
+            original_total_len = input_ids.shape[-1]
+            start_idx = original_total_len - logits_to_keep - 1
+            end_idx = original_total_len - 1
+            per_token_logps = per_token_logps[:, start_idx:end_idx]
             if compute_entropy:
-                entropies = entropies[:, -logits_to_keep - 1:-1]
+                entropies = entropies[:, start_idx:end_idx]
 
         return per_token_logps, entropies
 
@@ -1649,6 +1681,11 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         input_ids = model_inputs['input_ids']
         is_padding_free = self.template.padding_free
         use_sp = self.template.sequence_parallel_size > 1
+        # Eviction replay: the batch's record rides along as a model keyword and replaces the attention mask.
+        # Policy, old-log-prob, reference and teacher forwards all pass here, so they all use the same record.
+        replay = None
+        if self.eviction_config is not None:
+            model_inputs, replay = replay_forward_inputs(model_inputs, required=self.eviction_replay)
 
         # Store metadata for padding_free restoration
         if is_padding_free:
@@ -1667,6 +1704,9 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
             # Returns [1, total_nnz] in padding_free mode, or [batch_size, logits_to_keep] otherwise
             logps, entropies = self._get_logps_via_local_forward(
                 model, model_inputs, logits_to_keep, input_ids, compute_entropy=compute_entropy)
+        if replay is not None:
+            # A model that drops the keyword before its attention layers would have run dense, silently.
+            replay.check_consumed()
 
         # Unpad for padding_free mode (both SP and non-SP paths need this)
         if is_padding_free:
@@ -1784,6 +1824,8 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         return rollout_log_ratio, rollout_is_weights
 
     def compute_liger_loss(self, unwrapped_model, model_inputs: Dict[str, Any], grpo_batch: GRPOBatch):
+        if self.eviction_replay:
+            raise NotImplementedError('The Liger GRPO loss runs its own forward without the eviction record')
         assert not self.template.padding_free
         assert self.advantage_estimator == 'grpo'
         input_ids = model_inputs['input_ids']
@@ -2062,6 +2104,10 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                     chunk_model_inputs[key] = val[start_idx:end_idx]
             elif isinstance(val, list) and len(val) == batch_size:
                 chunk_model_inputs[key] = val[start_idx:end_idx]
+            elif key == KV_EVICT_KEY:
+                if self.template.padding_free:
+                    raise NotImplementedError('Eviction replay cannot split a packed batch into chunks')
+                chunk_model_inputs[key] = val.slice_rows(start_idx, end_idx)
             else:
                 chunk_model_inputs[key] = val
 
@@ -2205,6 +2251,72 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         # Confidence-gated teacher distillation auxiliary loss (added to the GRPO policy loss).
         self.sdar_loss_coef = args.sdar_loss_coef
         self.sdar_gate_beta = args.sdar_gate_beta
+
+    def _prepare_eviction_replay(self):
+        """Settings of the training forward for rollouts from an evicting KV cache.
+
+        ``self.eviction_config`` / ``self.eviction_replay`` are set by ``_prepare_rollout_params``.
+        """
+        args = self.args
+        self._replay_kwargs = None
+        self._generation_count = 0
+        self.reuse_rollout_logps = False
+        if self.eviction_config is None:
+            return
+        # The gap between the rollout's log-probs and the trainer's is the health signal of this setup.
+        self.log_rollout_offpolicy_metrics = True
+        self.replay_gap_floor = args.replay_gap_floor
+        if not self.eviction_replay:
+            logger.warning('kv_evict_policy is set but eviction_replay is off: tokens are sampled from the '
+                           'evicting cache while the trainer differentiates the dense model.')
+            return
+        from swift.kv_evict.trainer_utils import check_sequence_parallel_supported, sp_head_offset
+        check_sequence_parallel_supported()
+        if self.multi_turn_scheduler is not None:
+            # The engine reads every turn's prompt from scratch, so earlier turns are evicted under a different
+            # schedule than the one they were sampled under. One forward can reproduce all turns only if one
+            # cache persists across them, which is not implemented.
+            raise NotImplementedError('Eviction replay does not support multi-turn rollouts yet: it needs a cache '
+                                      'that persists across turns. Use eviction_replay=false to run them anyway.')
+        self._replay_kwargs = args.get_replay_kwargs()
+        self._replay_head_offset_fn = sp_head_offset if self.template.sequence_parallel_size > 1 else None
+        if args.reuse_rollout_logps:
+            if args.eviction_record_source != 'rollout':
+                raise ValueError('reuse_rollout_logps needs eviction_record_source=rollout: with a record from a '
+                                 'chunked re-read the trainer\'s log-probs differ from the sampling log-probs.')
+            self.reuse_rollout_logps = True
+        if self._has_teacher and (self._has_teacher_explicit() or self._is_dynamic_self_distillation):
+            logger.warning('Eviction replay with a teacher: the teacher forward uses the eviction record of '
+                           'the rollout and must have the same number of layers and KV heads as the policy.')
+
+    def _audit_replay(self, grpo_batch: GRPOBatch) -> None:
+        """Compare the trainer's log-probs at the rollout weights with the sampling log-probs.
+
+        Under replay with the rollout's record the two are the same function, so their gap should sit at the
+        numerical noise floor. A larger gap means the record or the mask is wrong.
+        """
+        if grpo_batch.rollout_per_token_logps is None:
+            raise RuntimeError('The evicting engine returned no usable sampling log-probs for this batch (their '
+                               'count does not match the completion tokens the trainer encoded).')
+        from swift.kv_evict.trainer_utils import replay_gap_metrics
+        mode = 'train' if self.model.training else 'eval'
+        stats = replay_gap_metrics(grpo_batch.old_per_token_logps, grpo_batch.rollout_per_token_logps,
+                                   grpo_batch.completion_mask)
+        self._metrics[mode]['replay/logp_abs_gap'].append(stats['abs_gap'])
+        self._metrics[mode]['replay/logp_max_gap'].append(stats['max_gap'])
+        self._metrics[mode]['replay/kl'].append(stats['kl'])
+        floor = self.replay_gap_floor
+        expects_match = self.eviction_replay and self.args.eviction_record_source == 'rollout'
+        if floor is None or not expects_match:
+            return
+        if stats['abs_gap'] > 10 * floor:
+            raise RuntimeError(
+                f"Replay gap {stats['abs_gap']:.3e} (mean |log pi_old - log mu|) exceeds 10 times the noise floor "
+                f'{floor:.3e}: the eviction record or the replay mask is wrong. Stopping.')
+        if stats['abs_gap'] > 2 * floor and self.rollout_importance_sampling_mode is None:
+            logger.warning(f"Replay gap {stats['abs_gap']:.3e} is above 2 times the noise floor {floor:.3e}; "
+                           'turning on token-level truncated rollout importance sampling. Investigate.')
+            self.rollout_importance_sampling_mode = 'token_truncate'
 
     def _rlsd_effective_lambda(self) -> float:
         """RLSD lambda schedule (mirrors RLSD/verl/trainer/opsd_trainer.py:1952-1961).

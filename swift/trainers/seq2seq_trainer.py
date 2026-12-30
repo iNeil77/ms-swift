@@ -31,9 +31,28 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
         self.model_accepts_loss_kwargs = True  # fix transformers>=4.46.2
         if self.template.model_accepts_loss_kwargs is not None:
             self.model_accepts_loss_kwargs = self.template.model_accepts_loss_kwargs
+        # Training through a bounded, evicting KV cache (`--kv_evict_policy`), see `swift.kv_evict`.
+        self.eviction_config = self.args.get_eviction_config(supervised=True)
+        if self.eviction_config is not None:
+            from swift.kv_evict.trainer_utils import check_sequence_parallel_supported
+            check_sequence_parallel_supported()
+            if self.model.model_meta.is_multimodal:
+                raise NotImplementedError('kv_evict_policy supports text-only models')
+            logger.info(f'SFT runs through an evicting KV cache: {self.eviction_config}')
         if self.args.predict_with_generate:
-            self.infer_engine = TransformersEngine(
-                self.model, template=self.template, max_batch_size=self.args.per_device_eval_batch_size)
+            if self.eviction_config is not None:
+                # Evaluate the model the way it is trained: generation through the same cache.
+                from swift.kv_evict.engine import EvictingTransformersEngine
+                self.infer_engine = EvictingTransformersEngine(
+                    self.model,
+                    template=self.template,
+                    eviction_config=self.eviction_config,
+                    allow_truncated_sampling=True,
+                    max_batch_size=self.args.per_device_eval_batch_size)
+                self.infer_engine.return_records = False
+            else:
+                self.infer_engine = TransformersEngine(
+                    self.model, template=self.template, max_batch_size=self.args.per_device_eval_batch_size)
         self.jsonl_writer = JsonlWriter(os.path.join(self.args.output_dir, 'predict.jsonl'))
 
     @staticmethod
@@ -139,8 +158,25 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
                 logger.warning_once('The cross_entropy loss function defined in Liger Kernel will not '
                                     'take effect, potentially leading to increased GPU memory consumption.')
             labels = inputs.pop('labels')
+        eviction = None
+        if self.eviction_config is not None:
+            # The attention layers read every sequence in chunks through the cache and take the eviction
+            # decisions themselves; the loss and everything after it are unchanged.
+            from swift.kv_evict.trainer_utils import chunked_eviction_inputs
+            eviction = chunked_eviction_inputs(
+                inputs,
+                self.eviction_config,
+                position_ids=text_position_ids,
+                padding_free=self.template.padding_free,
+                score_kernel=self.args.kv_score_kernel,
+                **self.args.get_replay_kwargs())
         outputs = self.template.compute_sft_loss(model, inputs, num_items_in_batch=num_items_in_batch, trainer=self)
         mode = 'train' if self.model.training else 'eval'
+        if eviction is not None:
+            # A model that drops the keyword before its attention layers would have trained dense, silently.
+            eviction.check_consumed(self.template.get_base_model(self.model).config.num_hidden_layers)
+            self.custom_metrics[mode]['kv_evicted_fraction'].update(
+                torch.tensor(eviction.eviction_stats()['evicted_fraction']))
         if getattr(outputs, 'aux_loss', None) is not None:
             self.custom_metrics[mode]['aux_loss'].update(outputs.aux_loss)
         # Save past state if it exists

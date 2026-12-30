@@ -350,6 +350,9 @@ class RolloutTrainerMixin(BaseRolloutTrainerMixin, RLHFTrainerMixin):
         if hasattr(args, 'completion_length_limit_scope'):  # GRPO colocate
             self.completion_length_limit_scope = args.completion_length_limit_scope
         self.async_generate = args.async_generate
+        # Fixed-state rollouts: a bounded KV cache with eviction, replayed in the training forward.
+        self.eviction_config = args.get_eviction_config() if hasattr(args, 'get_eviction_config') else None
+        self.eviction_replay = self.eviction_config is not None and args.eviction_replay
 
         # Enable logprobs for vLLM importance sampling if requested
         structured_outputs_regex = getattr(args, 'structured_outputs_regex', None)
@@ -364,7 +367,8 @@ class RolloutTrainerMixin(BaseRolloutTrainerMixin, RLHFTrainerMixin):
             repetition_penalty=args.repetition_penalty,
             stop=args.stop_words,
             return_details=True,
-            logprobs=args.use_vllm,
+            # The evicting engine records the sampling log-probs as well; replay is audited against them.
+            logprobs=args.use_vllm or self.eviction_config is not None,
             structured_outputs_regex=structured_outputs_regex)
 
         self.disable_rollout_importance_sampling = False
@@ -392,7 +396,21 @@ class RolloutTrainerMixin(BaseRolloutTrainerMixin, RLHFTrainerMixin):
             infer_template.padding_free = False
             infer_template.sequence_parallel_size = 1
             infer_template.remove_unused_columns = True
-            self.engine = TransformersEngine(self.model, template=infer_template, max_batch_size=0)
+            if self.eviction_config is not None:
+                from swift.kv_evict.engine import EvictingTransformersEngine
+                self.engine = EvictingTransformersEngine(
+                    self.model,
+                    template=infer_template,
+                    eviction_config=self.eviction_config,
+                    share_prompt_prefill=args.kv_share_prompt_prefill,
+                    record_source=args.eviction_record_source,
+                    max_batch_size=args.kv_rollout_batch_size)
+                # Its log-probs are those of the distribution the tokens were sampled from.
+                self.disable_rollout_importance_sampling = False
+                logger.info(f'Rollouts run through an evicting KV cache: {self.eviction_config}, '
+                            f'replay={self.eviction_replay}, record_source={args.eviction_record_source}')
+            else:
+                self.engine = TransformersEngine(self.model, template=infer_template, max_batch_size=0)
             return
 
         if not is_vllm_available():

@@ -198,7 +198,11 @@ class SftArguments(SwanlabArguments, TunerArguments, BaseArguments, Seq2SeqTrain
                 if not support_padding_free:
                     raise ValueError(f'Template `{self.template}` does not support padding free or packing.')
             supported_impls = ['flash_attn', 'flash_attention_2', 'flash_attention_3', 'flash_attention_4']
-            if self.attn_impl not in supported_impls:
+            # With an evicting KV cache (`--kv_evict_policy`) the attention of a packed row is computed per
+            # sequence by `swift.kv_evict`, with any attention implementation. Only a dense forward needs the
+            # variable-length flash kernel.
+            evicting = getattr(self, 'kv_evict_enabled', False) and getattr(self, 'eviction_replay', True)
+            if self.attn_impl not in supported_impls and not evicting:
                 supported_impls_str = ', '.join([f'"{impl}"' for impl in supported_impls])
                 raise ValueError(f'The "{feature}" feature requires a flash attention implementation. '
                                  f'Please use one of: {supported_impls_str}.')

@@ -532,7 +532,11 @@ class RLHFArguments(TeacherModelArguments, GRPOArguments, PPOArguments, RewardMo
 
     def _check_grpo(self):
         if self.rlhf_type != 'grpo':
+            if self.kv_evict_enabled:
+                raise NotImplementedError(
+                    f"kv_evict_policy is implemented for rlhf_type 'grpo', not {self.rlhf_type!r}.")
             return
+        self._check_kv_evict()
         import importlib.metadata
         import trl
         from packaging import version
