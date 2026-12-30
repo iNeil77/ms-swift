@@ -165,8 +165,7 @@ class SequenceParallel:
                     return origin_find_packed_sequence_indices(position_ids)
                 real_position_ids = self.real_position_ids
                 if real_position_ids is not None:
-                    position_ids = self.pad(
-                        real_position_ids, padding_value=-1, position_ids=real_position_ids)
+                    position_ids = self.pad(real_position_ids, padding_value=-1, position_ids=real_position_ids)
                 return origin_find_packed_sequence_indices(position_ids)
 
             masking_utils.find_packed_sequence_indices = find_packed_sequence_indices
@@ -183,8 +182,7 @@ class SequenceParallel:
                 def remap_positions_for_packed_sequence(mask_function, position_ids: torch.Tensor):
                     real_position_ids = self.real_position_ids
                     if self.world_size > 1 and real_position_ids is not None:
-                        position_ids = self.pad(
-                            real_position_ids, padding_value=-1, position_ids=real_position_ids)
+                        position_ids = self.pad(real_position_ids, padding_value=-1, position_ids=real_position_ids)
                     return origin_remap_positions(mask_function, position_ids)
 
                 masking_utils.remap_positions_for_packed_sequence = remap_positions_for_packed_sequence
@@ -228,7 +226,10 @@ class SequenceParallel:
                                                                            **kwargs)
             if dist_attn.local_attn is None:
 
-                def _attention(query, key, value, *args, **kwargs):
+                # The closure is built once and shared by all layers, so it must not capture the attention
+                # module of the layer that happens to call first: `sp_module` is the module of each call.
+                def _attention(query, key, value, *args, sp_module, **kwargs):
+                    module = sp_module
                     query = query.transpose(1, 2)
                     key = key.transpose(1, 2)
                     value = value.transpose(1, 2)
@@ -286,8 +287,13 @@ class SequenceParallel:
                 dist_attn.local_attn = _attention
 
             return dist_attn(
-                query_states.transpose(1, 2), key_states.transpose(1, 2), value_states.transpose(1, 2), attention_mask,
-                *args, **kwargs), None
+                query_states.transpose(1, 2),
+                key_states.transpose(1, 2),
+                value_states.transpose(1, 2),
+                attention_mask,
+                *args,
+                sp_module=module,
+                **kwargs), None
 
         def local_sdpa_attn(module: torch.nn.Module, query_states, key_states, value_states, attention_mask, *args,
                             dist_attn, **kwargs):
@@ -297,18 +303,24 @@ class SequenceParallel:
                                                               attention_mask, *args, **kwargs)
             if dist_attn.local_attn is None:
 
-                def _attention(query, key, value, *args, **kwargs):
+                # Built once and shared by all layers; see `local_flash_attn`.
+                def _attention(query, key, value, *args, sp_module, **kwargs):
                     query = query.transpose(1, 2)
                     key = key.transpose(1, 2)
                     value = value.transpose(1, 2)
                     if self.rp_world_size > 1:
                         raise NotImplementedError('SDPA does not support Ring attention.')
-                    return ALL_ATTENTION_FUNCTIONS['sdpa_origin'](module, query, key, value, *args, **kwargs)[0]
+                    return ALL_ATTENTION_FUNCTIONS['sdpa_origin'](sp_module, query, key, value, *args, **kwargs)[0]
 
                 dist_attn.local_attn = _attention
             return dist_attn(
-                query_states.transpose(1, 2), key_states.transpose(1, 2), value_states.transpose(1, 2), attention_mask,
-                *args, **kwargs), None
+                query_states.transpose(1, 2),
+                key_states.transpose(1, 2),
+                value_states.transpose(1, 2),
+                attention_mask,
+                *args,
+                sp_module=module,
+                **kwargs), None
 
         ALL_ATTENTION_FUNCTIONS['flash_attention_2_origin'] = ALL_ATTENTION_FUNCTIONS['flash_attention_2']
         ALL_ATTENTION_FUNCTIONS['sdpa_origin'] = ALL_ATTENTION_FUNCTIONS['sdpa']
